@@ -1,5 +1,7 @@
 # nmem Edge
 
+[![ci](https://github.com/DavidMusk93/nmem-edge/actions/workflows/ci.yml/badge.svg)](https://github.com/DavidMusk93/nmem-edge/actions/workflows/ci.yml)
+
 `nmem-edge` implements the supported 63-tool subset of the nmem `0.10.116`
 MCP contract. The configured gateway forwards reads and writes to the owner.
 Only an unavailable owner activates the complete SQLite query backup.
@@ -200,6 +202,50 @@ scripts from that checkout, which vendors this repository as a submodule.
 
 The acceptance suite uses temporary state and ports 14243 and 14244. It
 refuses to run if either port is already occupied.
+
+## Adapting To A New Owner Contract
+
+The owner's `tools/list` contract is pinned in
+`tests/fixtures/upstream-tools-list-<version>.json` and asserted by the
+contract and tool-semantics tests. When the owner publishes a new version,
+regenerate the pinned snapshot from the owner itself instead of editing it by
+hand:
+
+```bash
+NMEM_EDGE_OWNER_MCP_URL=http://100.64.0.10:14242/mcp/ \
+NMEM_EDGE_OWNER_API_KEY_FILE=/run/secrets/nmem-owner-api-key \
+  scripts/check-owner-contract.py
+```
+
+The probe performs `initialize` + `tools/list`, compares every tool
+(name, description, schemas, annotations) against the pinned fixture, and
+prints a bounded summary:
+
+```text
+[owner tools/list] --> [pinned fixture]
+         |                    |
+         +------ compare -----+
+                    |
+        +-----------+-----------+
+        |           |           |
+   [added N]   [removed N]  [changed N]
+        +-- unchanged: N --+
+```
+
+Exit `0` means the pinned snapshot is exact; exit `2` means drift that needs an
+adaptation change; exit `1` is a probe or input failure. Use `--write PATH` to
+emit a normalized snapshot governed by `--fixture`, and `--fixture PATH` to
+compare against a specific pinned version.
+
+Adaptation order: regenerate the snapshot, diff it, update the local tool
+semantics and README table for any behavior change, then let the contract and
+tool-semantics tests prove the result. The snapshot writer is byte-stable -
+sorted tools, sorted keys, literal Unicode, no trailing newline - so a
+regenerated baseline that matches the repository produces no diff.
+
+Current baseline, verified against the live owner on 2026-12-01: owner version
+`0.10.116`, 75 tools, and the regenerated snapshot is byte-identical to the
+pinned fixture.
 
 ## Configuration
 
@@ -706,3 +752,17 @@ For corruption, failed migration, or disk loss:
 
 Do not delete pending or uncertain operations, unresolved conflicts, or
 tombstones that have not met their two-snapshot clearance condition.
+
+## Scope And License
+
+This repository owns the edge crate, the `nmem-edge.service` unit, the pinned
+owner fixtures, and this runbook. It is the project's whole surface: host
+operator scripts that install the unit or drive acceptance on a specific
+machine live in the repository that vendors this one as a submodule.
+
+Deployment values - tailnet address, tunnel hostname, remote identity, and
+credentials - are never committed. They enter through the systemd environment
+file or the process environment; examples in this runbook use documentation
+ranges only.
+
+Released under the MIT License; see `LICENSE`.
