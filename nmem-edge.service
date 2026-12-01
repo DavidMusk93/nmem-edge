@@ -1,0 +1,45 @@
+[Unit]
+Description=Locally authoritative nmem MCP edge service
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=30
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=nmem-edge
+Group=nmem-edge
+SupplementaryGroups=
+WorkingDirectory=/var/lib/nmem-edge
+EnvironmentFile=-/etc/nmem-edge/nmem-edge.env
+ExecStart=/usr/local/bin/nmem-edge serve
+Restart=on-failure
+RestartSec=2
+KillMode=control-group
+TimeoutStartSec=30
+TimeoutStopSec=10
+UMask=0077
+StateDirectory=nmem-edge
+RuntimeDirectory=nmem-edge
+ReadWritePaths=/var/lib/nmem-edge /run/nmem-edge
+NoNewPrivileges=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+PrivateDevices=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RestrictRealtime=true
+RestrictNamespaces=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallArchitectures=native
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

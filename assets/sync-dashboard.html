@@ -1,0 +1,578 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>nmem-edge synchronization</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      font-optical-sizing: auto;
+      background: #f5f5f7;
+      color: #1d1d1f;
+      --surface: rgba(255, 255, 255, 0.86);
+      --surface-solid: #ffffff;
+      --line: #d2d2d7;
+      --muted: #6e6e73;
+      --blue: #0066cc;
+      --green: #188038;
+      --amber: #a15c00;
+      --red: #b3261e;
+      --inactive: #e8e8ed;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; min-width: 320px; background: #f5f5f7; }
+    header {
+      position: sticky;
+      top: 0;
+      z-index: 3;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      min-height: 58px;
+      padding: 10px 24px;
+      background: var(--surface);
+      backdrop-filter: blur(20px) saturate(160%);
+      border-bottom: 1px solid rgba(0, 0, 0, 0.08);
+    }
+    h1 { margin: 0; font-size: 18px; line-height: 1.2; font-weight: 650; letter-spacing: 0; }
+    .identity { display: flex; align-items: baseline; gap: 10px; min-width: 0; }
+    .identity span { color: var(--muted); font: 12px/1.3 ui-monospace, SFMono-Regular, monospace; }
+    .connection { display: flex; align-items: center; gap: 7px; color: var(--muted); font-size: 12px; }
+    .dot { width: 8px; height: 8px; flex: 0 0 auto; border-radius: 50%; background: var(--muted); }
+    .dot.live { background: var(--green); }
+    .dot.warn { background: var(--amber); }
+    .dot.error { background: var(--red); }
+    main { width: min(1440px, 100%); margin: 0 auto; padding: 0 24px 36px; }
+    .summary {
+      display: grid;
+      grid-template-columns: minmax(150px, 1.3fr) repeat(7, minmax(92px, 1fr));
+      border-bottom: 1px solid var(--line);
+    }
+    .summary > div { min-height: 88px; padding: 18px 16px; border-right: 1px solid var(--line); }
+    .summary > div:first-child { padding-left: 0; }
+    .summary > div:last-child { border-right: 0; }
+    .label { color: var(--muted); font-size: 11px; line-height: 1.3; text-transform: uppercase; }
+    .value { margin-top: 7px; font-size: 22px; line-height: 1.1; font-weight: 630; letter-spacing: 0; }
+    .value.phase { color: var(--blue); font-size: 20px; overflow-wrap: anywhere; }
+    section { padding: 24px 0; border-bottom: 1px solid var(--line); }
+    section:last-child { border-bottom: 0; }
+    h2 { margin: 0 0 14px; font-size: 14px; line-height: 1.3; font-weight: 650; letter-spacing: 0; }
+    .pipeline {
+      display: grid;
+      grid-template-columns: repeat(8, minmax(82px, 1fr));
+      gap: 6px;
+    }
+    .stage {
+      display: grid;
+      align-content: center;
+      min-height: 62px;
+      padding: 8px;
+      border: 1px solid var(--line);
+      border-radius: 6px;
+      background: var(--surface-solid);
+      color: var(--muted);
+      text-align: center;
+      font-size: 11px;
+      line-height: 1.25;
+    }
+    .stage.active { border-color: var(--blue); color: #ffffff; background: var(--blue); }
+    .stage.complete { border-color: #9bc7a7; color: var(--green); background: #edf7ef; }
+    .passport-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 10px;
+    }
+    .passport-card {
+      min-width: 0;
+      padding: 13px;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      background: var(--surface-solid);
+    }
+    .passport-heading { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+    .passport-name { font-size: 12px; line-height: 1.3; font-weight: 650; }
+    .passport-status {
+      flex: 0 0 auto;
+      font-size: 10px;
+      line-height: 1.3;
+      font-weight: 650;
+      text-transform: uppercase;
+    }
+    .passport-status[data-status="ready"] { color: var(--green); }
+    .passport-status[data-status="degraded"],
+    .passport-status[data-status="unknown"] { color: var(--amber); }
+    .passport-status[data-status="blocked"] { color: var(--red); }
+    .passport-status[data-status="disabled"] { color: var(--muted); }
+    .passport-reason {
+      min-height: 31px;
+      margin: 9px 0 0;
+      color: var(--muted);
+      font-size: 11px;
+      line-height: 1.4;
+    }
+    .passport-detail {
+      margin: 8px 0 0;
+      font: 10px/1.4 ui-monospace, SFMono-Regular, monospace;
+      overflow-wrap: anywhere;
+    }
+    .details { display: grid; grid-template-columns: 1.4fr 1fr; gap: 36px; }
+    dl { display: grid; grid-template-columns: minmax(140px, 0.8fr) minmax(160px, 1.2fr); margin: 0; }
+    dt, dd { margin: 0; min-height: 34px; padding: 8px 0; border-bottom: 1px solid var(--line); font-size: 12px; }
+    dt { color: var(--muted); }
+    dd { text-align: right; font-family: ui-monospace, SFMono-Regular, monospace; overflow-wrap: anywhere; }
+    .transport { display: inline-flex; align-items: center; justify-content: flex-end; gap: 7px; }
+    .table-scroll { max-width: 100%; overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; table-layout: fixed; font-size: 12px; }
+    th, td { padding: 9px 8px; border-bottom: 1px solid var(--line); text-align: left; overflow-wrap: anywhere; }
+    th { color: var(--muted); font-size: 11px; font-weight: 560; }
+    th.measure, td.measure {
+      text-align: right;
+      white-space: nowrap;
+      font-variant-numeric: tabular-nums;
+    }
+    .compact-label { display: none; }
+    .empty { color: var(--muted); text-align: center; padding: 26px 8px; }
+    footer { padding-top: 18px; color: var(--muted); font-size: 11px; }
+    @media (max-width: 900px) {
+      header { padding-inline: 16px; }
+      main { padding-inline: 16px; }
+      .summary { grid-template-columns: repeat(4, 1fr); }
+      .summary > div { border-bottom: 1px solid var(--line); }
+      .summary > div:first-child { padding-left: 16px; }
+      .pipeline { grid-template-columns: repeat(4, 1fr); }
+      .passport-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .details { grid-template-columns: 1fr; gap: 24px; }
+    }
+    @media (max-width: 520px) {
+      header { align-items: flex-start; gap: 8px; }
+      .identity { display: block; }
+      .identity span { display: block; margin-top: 4px; }
+      .summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .summary > div { min-height: 78px; padding: 14px 10px; }
+      .summary > div:first-child { padding-left: 10px; }
+      .value { font-size: 19px; }
+      .value.phase { font-size: 17px; }
+      .pipeline { grid-template-columns: repeat(2, 1fr); }
+      .passport-grid { grid-template-columns: 1fr; }
+      dl { grid-template-columns: minmax(110px, 0.9fr) minmax(130px, 1.1fr); }
+      #epochs-table col:nth-child(3), #epochs-table col:nth-child(5),
+      #epochs-table th:nth-child(3), #epochs-table td:nth-child(3),
+      #epochs-table th:nth-child(5), #epochs-table td:nth-child(5),
+      #operations-table col:nth-child(4), #operations-table col:nth-child(5),
+      #operations-table th:nth-child(4), #operations-table td:nth-child(4),
+      #operations-table th:nth-child(5), #operations-table td:nth-child(5) { display: none; }
+      .wide-label { display: none; }
+      .compact-label { display: inline; }
+    }
+    @media (prefers-reduced-transparency: reduce) {
+      header { background: var(--surface-solid); backdrop-filter: none; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      * { scroll-behavior: auto !important; transition: none !important; }
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        background: #1c1c1e;
+        color: #f5f5f7;
+        --surface: rgba(35, 35, 38, 0.9);
+        --surface-solid: #2c2c2e;
+        --line: #48484a;
+        --muted: #aeaeb2;
+        --blue: #0a84ff;
+        --green: #32d74b;
+        --amber: #ffd60a;
+        --red: #ff453a;
+        --inactive: #3a3a3c;
+      }
+      body { background: #1c1c1e; }
+      .stage.complete { border-color: #245f31; color: var(--green); background: #1c3322; }
+    }
+  </style>
+</head>
+<body data-sync-dashboard>
+  <header>
+    <div class="identity">
+      <h1>nmem-edge synchronization</h1>
+      <span id="revision">revision unavailable</span>
+    </div>
+    <div class="connection"><span class="dot" id="connection-dot"></span><span id="connection">Connecting</span></div>
+  </header>
+  <main>
+    <div class="summary">
+      <div><div class="label">Phase</div><div class="value phase" id="phase">disabled</div></div>
+      <div><div class="label">Backlog</div><div class="value" id="backlog">0</div></div>
+      <div><div class="label">In flight</div><div class="value" id="in-flight">0</div></div>
+      <div><div class="label">Conflicts</div><div class="value" id="conflicts">0</div></div>
+      <div><div class="label">Latest trigger</div><div class="value" id="trigger">—</div></div>
+      <div><div class="label">Export state</div><div class="value" id="export-state">idle</div></div>
+      <div><div class="label">Export succeeded</div><div class="value" id="export-succeeded">0</div></div>
+      <div><div class="label">Export failed</div><div class="value" id="export-failed">0</div></div>
+    </div>
+
+    <section>
+      <h2>Capability passport</h2>
+      <div class="passport-grid" id="capability-passport"></div>
+    </section>
+
+    <section>
+      <h2>Pipeline</h2>
+      <div class="pipeline" id="pipeline"></div>
+    </section>
+
+    <section class="details">
+      <div>
+        <h2>Active epoch</h2>
+        <dl>
+          <dt>Epoch</dt><dd id="epoch">—</dd>
+          <dt>Run</dt><dd id="run">—</dd>
+          <dt>Batch</dt><dd id="batch">0</dd>
+          <dt>Completed</dt><dd id="completed">0</dd>
+          <dt>Operation class</dt><dd id="operation">—</dd>
+          <dt>Outbox digest</dt><dd id="outbox">—</dd>
+          <dt>Snapshot</dt><dd id="snapshot">—</dd>
+          <dt>Snapshot objects</dt><dd id="snapshot-objects">0</dd>
+          <dt>Export compressed</dt><dd id="export-compressed">—</dd>
+          <dt>Export uncompressed</dt><dd id="export-uncompressed">—</dd>
+          <dt>Parse duration</dt><dd id="parse-duration">—</dd>
+          <dt>Verification pass</dt><dd id="verification">0</dd>
+          <dt>Last progress</dt><dd id="progress-age">—</dd>
+        </dl>
+      </div>
+      <div>
+        <h2>Transport</h2>
+        <dl>
+          <dt>Active path</dt><dd id="transport">—</dd>
+          <dt>Tailscale</dt><dd><span class="transport"><span class="dot" id="tailscale-dot"></span><span id="tailscale">disabled</span></span></dd>
+          <dt>Cloudflare</dt><dd><span class="transport"><span class="dot" id="cloudflare-dot"></span><span id="cloudflare">disabled</span></span></dd>
+          <dt>Event stream</dt><dd id="event-state">disabled</dd>
+          <dt>Event path</dt><dd id="event-transport">—</dd>
+          <dt>Event generation</dt><dd id="event-generation">0</dd>
+          <dt>Events accepted / rejected</dt><dd id="event-counts">0 / 0</dd>
+          <dt>Reconnects / disconnects</dt><dd id="event-transitions">0 / 0</dd>
+          <dt>Next repair</dt><dd id="next-repair">—</dd>
+          <dt>Concurrency</dt><dd id="concurrency">0 / 0</dd>
+          <dt>Effects</dt><dd id="effects">0 / 0</dd>
+          <dt>Last outcome</dt><dd id="outcome">—</dd>
+          <dt>Error class</dt><dd id="error">—</dd>
+        </dl>
+      </div>
+    </section>
+
+    <section class="details">
+      <div>
+        <h2>Compatibility</h2>
+        <dl>
+          <dt>Classification</dt><dd id="compatibility">unknown</dd>
+          <dt>Push</dt><dd id="push-compatibility">unchecked</dd>
+          <dt>Pull</dt><dd id="pull-compatibility">unchecked</dd>
+          <dt>Upstream version</dt><dd id="upstream-version">—</dd>
+          <dt>Required fingerprint</dt><dd id="contract-fingerprint">—</dd>
+        </dl>
+      </div>
+      <div>
+        <h2>Resources</h2>
+        <dl>
+          <dt>Resident memory</dt><dd id="rss">—</dd>
+          <dt>Peak resident memory</dt><dd id="peak-rss">—</dd>
+          <dt>SQLite main</dt><dd id="database">—</dd>
+          <dt>SQLite WAL</dt><dd id="wal">—</dd>
+          <dt>SQLite freelist</dt><dd id="freelist">—</dd>
+          <dt>Objects</dt><dd id="objects">—</dd>
+          <dt>Snapshots / decisions / attempts</dt><dd id="retained">—</dd>
+        </dl>
+      </div>
+    </section>
+
+    <section>
+      <h2>Recent operations</h2>
+      <div class="table-scroll">
+        <table id="operations-table" data-column-kinds="identifier,measure,identifier,identifier,identifier" hidden>
+          <colgroup>
+            <col style="width: 30%">
+            <col style="width: 14%">
+            <col style="width: 16%">
+            <col style="width: 20%">
+            <col style="width: 20%">
+          </colgroup>
+          <thead>
+            <tr>
+              <th>Operation</th>
+              <th class="measure">Local clock</th>
+              <th>Remote state</th>
+              <th>Checkpoint</th>
+              <th>Verified snapshot</th>
+            </tr>
+          </thead>
+          <tbody id="operations"></tbody>
+        </table>
+        <p class="empty" id="operations-empty">No local mutations</p>
+      </div>
+    </section>
+
+    <section>
+      <h2>Recent epochs</h2>
+      <div class="table-scroll">
+        <table id="epochs-table" data-column-kinds="identifier,identifier,measure,measure,measure,measure" hidden>
+          <colgroup>
+            <col style="width: 28%">
+            <col style="width: 18%">
+            <col style="width: 12%">
+            <col style="width: 14%">
+            <col style="width: 14%">
+            <col style="width: 14%">
+          </colgroup>
+          <thead>
+            <tr>
+              <th>Epoch</th>
+              <th>Outcome</th>
+              <th class="measure">Batch</th>
+              <th class="measure"><span class="wide-label">Completed</span><span class="compact-label">Done</span></th>
+              <th class="measure">Conflicts</th>
+              <th class="measure">Duration</th>
+            </tr>
+          </thead>
+          <tbody id="epochs"></tbody>
+        </table>
+        <p class="empty" id="epochs-empty">No completed epochs</p>
+      </div>
+    </section>
+    <footer>Private memory content, credentials, Space IDs, and object IDs are excluded from this surface.</footer>
+  </main>
+  <script>
+    const stages = [
+      ["export_initial", "Initial export"],
+      ["planning", "Plan"],
+      ["applying", "Apply"],
+      ["checkpointing", "Checkpoint"],
+      ["export_verify_1", "Verify 1"],
+      ["export_verify_2", "Verify 2"],
+      ["committing", "Commit"],
+      ["idle", "Idle"]
+    ];
+    const $ = (id) => document.getElementById(id);
+    const text = (id, value, fallback = "—") => { $(id).textContent = value ?? fallback; };
+    const humanize = (value) => value ? String(value).replace(/_/g, " ") : "—";
+    const stateClass = (value) => value === "healthy" ? "live" : value === "down" ? "error" : value === "disabled" ? "" : "warn";
+    const setDot = (id, value) => { $(id).className = `dot ${stateClass(value)}`; };
+    const bytes = (value) => {
+      if (value === null || value === undefined) return null;
+      const units = ["B", "KiB", "MiB", "GiB"];
+      let size = Number(value);
+      let index = 0;
+      while (size >= 1024 && index < units.length - 1) { size /= 1024; index += 1; }
+      return `${size.toFixed(index === 0 ? 0 : 1)} ${units[index]}`;
+    };
+    const deadline = (value) => {
+      if (!value) return null;
+      const remaining = (Number(value) - Date.now()) / 1000;
+      if (remaining <= 0) return "due";
+      if (remaining < 60) return `${Math.ceil(remaining)}s`;
+      return `${Math.ceil(remaining / 60)}m`;
+    };
+    const pipeline = $("pipeline");
+    stages.forEach(([phase, label]) => {
+      const node = document.createElement("div");
+      node.className = "stage";
+      node.dataset.phase = phase;
+      node.textContent = label;
+      pipeline.appendChild(node);
+    });
+    function renderPipeline(active) {
+      const activeIndex = stages.findIndex(([phase]) => phase === active);
+      [...pipeline.children].forEach((node, index) => {
+        node.className = `stage ${index === activeIndex ? "active" : index < activeIndex ? "complete" : ""}`;
+      });
+    }
+    const passportDimensions = [
+      ["local_write", "Local write", (value) => `Durable: ${value.durable ? "yes" : "no"}`],
+      ["retrieval", "Retrieval", (value) => `Initialized: ${value.initialized ? "yes" : "no"} · Complete: ${value.complete ? "yes" : "no"}`],
+      ["session_recovery", "Session recovery", (value) => `Durable: ${value.durable ? "yes" : "no"}`],
+      ["provider_tools", "Provider tools", (value) => `Configured: ${value.configured ? "yes" : "no"} · Dependent tools: ${value.dependent_tools?.length ?? 0}`],
+      ["remote_convergence", "Remote convergence", (value) => `Paths: ${humanize(value.tailscale)} / ${humanize(value.cloudflare)} · Pending: ${value.pending_operations ?? "—"} · Evidence age: ${value.evidence_age_ms == null ? "—" : `${value.evidence_age_ms} ms`}`],
+      ["space_profile_authority", "Space profile authority", (value) => `Authoritative: ${value.authoritative ? "yes" : "no"} · Cached: ${value.cached_at_unix_ms ? new Date(value.cached_at_unix_ms).toLocaleString() : "no"}`],
+      ["conflicts", "Conflicts", (value) => `Unresolved: ${value.unresolved ?? "—"}`]
+    ];
+    function renderPassport(passport) {
+      const container = $("capability-passport");
+      const dimensions = passport?.dimensions ?? {};
+      container.replaceChildren();
+      passportDimensions.forEach(([key, label, detail]) => {
+        const value = dimensions[key] ?? {};
+        const card = document.createElement("article");
+        card.className = "passport-card";
+
+        const heading = document.createElement("div");
+        heading.className = "passport-heading";
+        const name = document.createElement("div");
+        name.className = "passport-name";
+        name.textContent = label;
+        const status = document.createElement("div");
+        status.className = "passport-status";
+        status.dataset.status = value.status ?? "unknown";
+        status.textContent = humanize(value.status ?? "unknown");
+        heading.append(name, status);
+
+        const reason = document.createElement("p");
+        reason.className = "passport-reason";
+        reason.textContent = humanize(value.reason);
+        if (value.next_safe_action) {
+          reason.textContent += ` · Next: ${humanize(value.next_safe_action)}`;
+        }
+
+        const details = document.createElement("p");
+        details.className = "passport-detail";
+        details.textContent = detail(value);
+        card.append(heading, reason, details);
+        container.appendChild(card);
+      });
+    }
+    function renderEpochs(epochs) {
+      const body = $("epochs");
+      const table = $("epochs-table");
+      const empty = $("epochs-empty");
+      body.replaceChildren();
+      if (!epochs?.length) {
+        table.hidden = true;
+        empty.hidden = false;
+        return;
+      }
+      table.hidden = false;
+      empty.hidden = true;
+      epochs.forEach((epoch) => {
+        const row = document.createElement("tr");
+        const duration = Math.max(0, epoch.finished_at_unix_ms - epoch.started_at_unix_ms) / 1000;
+        [epoch.epoch_id, epoch.outcome, epoch.batch_size, epoch.completed, epoch.conflicts, `${duration.toFixed(1)}s`]
+          .forEach((value, index) => {
+            const cell = document.createElement("td");
+            if (index >= 2) cell.className = "measure";
+            cell.textContent = value;
+            row.appendChild(cell);
+          });
+        body.appendChild(row);
+      });
+    }
+    function renderOperations(operations, available) {
+      const body = $("operations");
+      const table = $("operations-table");
+      const empty = $("operations-empty");
+      body.replaceChildren();
+      if (!operations?.length) {
+        table.hidden = true;
+        empty.hidden = false;
+        empty.textContent = available ? "No local mutations" : "Operation status unavailable";
+        return;
+      }
+      table.hidden = false;
+      empty.hidden = true;
+      operations.forEach((operation) => {
+        const row = document.createElement("tr");
+        const values = [
+          `${operation.operation} · ${operation.operation_id.slice(-12)}`,
+          `G${operation.local.generation}`,
+          operation.remote.state,
+          operation.remote.checkpoint ?? "—",
+          operation.remote.verified_snapshot ?? "—"
+        ];
+        values.forEach((value, index) => {
+          const cell = document.createElement("td");
+          if (index === 1) cell.className = "measure";
+          cell.textContent = value;
+          row.appendChild(cell);
+        });
+        body.appendChild(row);
+      });
+    }
+    function render(data) {
+      text("revision", data.revision);
+      text("phase", data.phase);
+      text("backlog", data.backlog_total, "0");
+      text("completed", data.completed_total, "0");
+      text("in-flight", data.in_flight, "0");
+      text("conflicts", data.conflict_total, "0");
+      text("trigger", data.latest_trigger);
+      text("export-state", data.export_state, "idle");
+      text("export-succeeded", data.export_succeeded_total, "0");
+      text("export-failed", data.export_failed_total, "0");
+      text("epoch", data.epoch_id);
+      text("run", data.run_id);
+      text("batch", data.batch_size, "0");
+      text("operation", data.current_operation_class);
+      text("outbox", data.current_outbox_digest);
+      text("snapshot", data.initial_snapshot_id);
+      text("snapshot-objects", data.last_export_snapshot_objects, "0");
+      text("export-compressed", bytes(data.last_export_compressed_bytes));
+      text("export-uncompressed", bytes(data.last_export_uncompressed_bytes));
+      text("parse-duration", data.last_export_parse_duration_ms === undefined ? null : `${data.last_export_parse_duration_ms} ms`);
+      text("verification", data.verification_pass, "0");
+      const age = data.last_progress_at_unix_ms ? Math.max(0, Date.now() - data.last_progress_at_unix_ms) / 1000 : null;
+      text("progress-age", age === null ? null : `${age.toFixed(1)}s ago`);
+      text("transport", data.transport);
+      text("tailscale", data.tailscale);
+      text("cloudflare", data.cloudflare);
+      setDot("tailscale-dot", data.tailscale);
+      setDot("cloudflare-dot", data.cloudflare);
+      text("event-state", data.event_stream_state, "disabled");
+      text("event-transport", data.event_transport);
+      text("event-generation", data.event_generation, "0");
+      text("event-counts", `${data.events_accepted_total ?? 0} / ${data.events_rejected_total ?? 0}`);
+      text("event-transitions", `${data.event_reconnect_total ?? 0} / ${data.event_disconnect_total ?? 0}`);
+      text("next-repair", deadline(data.next_repair_at_unix_ms));
+      text("concurrency", `${data.in_flight} / ${data.max_in_flight}`);
+      text("effects", `${data.effects_completed} / ${data.effects_started}`);
+      text("compatibility", data.compatibility_state, "unknown");
+      text("push-compatibility", data.push_compatibility, "unchecked");
+      text("pull-compatibility", data.pull_compatibility, "unchecked");
+      text("upstream-version", data.upstream_version);
+      text("contract-fingerprint", data.required_contract_fingerprint);
+      text("rss", bytes(data.resources?.resident_memory_bytes));
+      text("peak-rss", bytes(data.resources?.peak_resident_memory_bytes));
+      text("database", bytes(data.resources?.database_bytes));
+      text("wal", bytes(data.resources?.wal_bytes));
+      text("freelist", bytes(data.resources?.freelist_bytes));
+      text("objects", data.resources?.objects);
+      const retained = data.resources ? `${data.resources.retained_snapshots ?? 0} / ${data.resources.retained_decisions ?? 0} / ${data.resources.retained_attempts ?? 0}` : null;
+      text("retained", retained);
+      text("outcome", data.last_outcome);
+      text("error", data.last_error_class);
+      renderPassport(data.capability_passport);
+      renderPipeline(data.phase);
+      renderOperations(data.recent_operations, data.recent_operations_available !== false);
+      renderEpochs(data.recent_epochs);
+    }
+    async function refresh() {
+      try {
+        const response = await fetch("/debug/sync", { cache: "no-store" });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        render(await response.json());
+        text("connection", "Live");
+        setDot("connection-dot", "healthy");
+      } catch (error) {
+        text("connection", "Unavailable");
+        setDot("connection-dot", "down");
+      }
+    }
+    refresh();
+    if ("EventSource" in window) {
+      const events = new EventSource("/debug/sync/events");
+      events.addEventListener("sync", (event) => {
+        try {
+          render(JSON.parse(event.data));
+          text("connection", "Live");
+          setDot("connection-dot", "healthy");
+        } catch (_) {
+          text("connection", "Invalid data");
+          setDot("connection-dot", "down");
+        }
+      });
+      events.onerror = () => {
+        text("connection", "Reconnecting");
+        setDot("connection-dot", "degraded");
+      };
+    } else {
+      setInterval(refresh, 1000);
+    }
+  </script>
+</body>
+</html>
