@@ -788,7 +788,7 @@ fn production_and_remote_write_configuration_is_explicit_and_bound() {
     ));
 
     config.remote_tailscale_url = Some("http://100.64.0.10:14242/mcp/".to_string());
-    config.remote_cloudflare_url = Some("https://nmem.guohuasun.com/mcp/".to_string());
+    config.remote_cloudflare_url = Some("https://nmem.example.com/mcp/".to_string());
     config.remote_credential_file = Some(PathBuf::from("/run/secrets/nmem-api-key"));
     config.validate().unwrap();
     config.sync_batch_size = 3;

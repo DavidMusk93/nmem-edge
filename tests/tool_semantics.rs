@@ -2133,7 +2133,7 @@ async fn owner_space_profiles_are_cached_and_served_while_the_owner_is_away() {
                     "usage": {"memories": 2710}
                 }]
             }),
-            "nmem.guohuasun.com",
+            "nmem.example.com",
             1_700_000_000_000,
         )
         .await
