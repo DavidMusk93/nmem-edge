@@ -296,6 +296,24 @@ impl Store {
                 if relation.remote_id.trim().is_empty() {
                     continue;
                 }
+                // A link whose peer this lane never imported (another Space, or
+                // not yet discovered) cannot be stored; skipping it keeps the
+                // rest of the memory's links instead of failing the whole
+                // repair and retrying forever.
+                let peer = if relation.from_memory_id == memory_id {
+                    &relation.to_memory_id
+                } else {
+                    &relation.from_memory_id
+                };
+                let peer_present: bool = transaction.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM remote_aliases
+                     WHERE remote_identity = ?1 AND object_type = 'Memory' AND remote_id = ?2)",
+                    params![remote_identity, peer],
+                    |row| row.get(0),
+                )?;
+                if !peer_present {
+                    continue;
+                }
                 keep.push(relation.remote_id.clone());
                 let mut value = relation.value.clone();
                 if !value["properties"].is_object() {
@@ -722,6 +740,38 @@ mod relation_tests {
         let present = rows(&store).await;
         assert_eq!(present.len(), 1);
         assert!(present[0].1.contains("supports"));
+    }
+
+    #[tokio::test]
+    async fn a_link_to_an_unimported_peer_is_skipped_not_failed() {
+        let (_temp, store, repair) = seeded().await;
+        let applied = store
+            .apply_cache_relations(
+                &repair,
+                vec![
+                    link(
+                        "rel-1",
+                        "m-focus",
+                        "m-peer-a",
+                        "depends_on",
+                        "active",
+                        "default",
+                    ),
+                    link(
+                        "rel-x",
+                        "m-focus",
+                        "m-unknown",
+                        "depends_on",
+                        "active",
+                        "default",
+                    ),
+                ],
+                2_000,
+            )
+            .await
+            .unwrap();
+        assert_eq!(applied, 1);
+        assert_eq!(rows(&store).await.len(), 1);
     }
 
     #[tokio::test]
