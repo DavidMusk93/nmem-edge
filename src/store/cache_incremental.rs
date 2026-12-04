@@ -204,6 +204,157 @@ impl Store {
         }).await
     }
 
+    /// Test-only read of the semantic links stored around one memory.
+    #[cfg(test)]
+    pub async fn relation_rows_for_test(
+        &self,
+        remote_identity: &str,
+        memory_id: &str,
+    ) -> Result<Vec<(String, String)>, StoreError> {
+        let identity = remote_identity.to_owned();
+        let memory = memory_id.to_owned();
+        self.run_blocking(move |inner| {
+            let connection = inner.connection()?;
+            let edge_id: Option<String> = connection
+                .query_row(
+                    "SELECT edge_id FROM remote_aliases
+                     WHERE remote_identity = ?1 AND object_type = 'Memory' AND remote_id = ?2",
+                    params![identity, memory],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(edge_id) = edge_id else {
+                return Ok(Vec::new());
+            };
+            let mut stmt = connection.prepare(
+                "SELECT relation_type, canonical_json FROM relationships
+                 WHERE remote_identity = ?1 AND relation_type = ?2
+                   AND (from_edge_id = ?3 OR to_edge_id = ?3)
+                 ORDER BY relationship_id",
+            )?;
+            let rows = stmt
+                .query_map(params![identity, "MEMORY_RELATES_TO", edge_id], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .await
+    }
+
+    /// Replace the semantic links the owner reports for one repaired memory.
+    ///
+    /// Only the `MEMORY_RELATES_TO` family is rewritten: labels, evolution and
+    /// mentions are projections of the memory body and belong to the import
+    /// path. A stale generation applies nothing, and an owner read that failed
+    /// before this call leaves every row untouched.
+    pub async fn apply_cache_relations(
+        &self,
+        repair: &CacheReadRepair,
+        relations: Vec<crate::sync::OwnerRelation>,
+        now: i64,
+    ) -> Result<u64, StoreError> {
+        let family = crate::sync::http::SEMANTIC_RELATION_FAMILY;
+        let remote_identity = repair.remote_identity.clone();
+        let space_id = repair.space_id.clone();
+        let memory_id = repair.memory_id.clone();
+        let generation = repair.generation;
+        self.run_blocking(move |inner| {
+            let mut connection = inner.connection()?;
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            super::require_current_process(&transaction, inner.process_generation)?;
+            // The body apply normally consumes the queued row first, so an
+            // absent row means "already completed"; a newer invalidation would
+            // have re-inserted one and must block these links instead.
+            let current: Option<i64> = transaction
+                .query_row(
+                    "SELECT generation FROM cache_read_repairs
+                     WHERE remote_identity = ?1 AND space_id = ?2 AND memory_id = ?3",
+                    params![remote_identity, space_id, memory_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if current.is_some_and(|queued| queued != generation) {
+                return Ok(0);
+            }
+            let alias: Option<String> = transaction
+                .query_row(
+                    "SELECT edge_id FROM remote_aliases
+                     WHERE remote_identity = ?1 AND object_type = 'Memory' AND remote_id = ?2",
+                    params![remote_identity, memory_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(focus_edge_id) = alias else {
+                // The memory itself was confirmed absent; its links went with it.
+                return Ok(0);
+            };
+            let mut applied = 0_u64;
+            let mut keep: Vec<String> = Vec::with_capacity(relations.len());
+            for relation in &relations {
+                if relation.remote_id.trim().is_empty() {
+                    continue;
+                }
+                keep.push(relation.remote_id.clone());
+                let mut value = relation.value.clone();
+                if !value["properties"].is_object() {
+                    value["properties"] = serde_json::json!({});
+                }
+                value["properties"]["relation_type"] =
+                    serde_json::json!(relation.relation_type.clone());
+                value["properties"]["status"] = serde_json::json!("active");
+                import::import_relationship(
+                    &transaction,
+                    &remote_identity,
+                    &relation.remote_id,
+                    &relation.from_memory_id,
+                    "Memory",
+                    &relation.to_memory_id,
+                    "Memory",
+                    family,
+                    value,
+                    generation,
+                )?;
+                applied += 1;
+            }
+            // Drop links the owner no longer reports. Endpoint resolution is
+            // done here rather than through aliases so a link whose peer was
+            // deleted locally still gets cleaned up.
+            let stale = transaction.prepare(
+                "SELECT relationship_id, remote_id, from_edge_id, to_edge_id FROM relationships
+                 WHERE remote_identity = ?1 AND relation_type = ?2
+                   AND (from_edge_id = ?3 OR to_edge_id = ?3)",
+            )?;
+            let mut stmt = stale;
+            let mut rows = stmt.query(params![remote_identity, family, focus_edge_id])?;
+            let mut deletes: Vec<String> = Vec::new();
+            while let Some(row) = rows.next()? {
+                let relationship_id: String = row.get(0)?;
+                let remote: Option<String> = row.get(1)?;
+                if remote
+                    .as_deref()
+                    .is_some_and(|id| keep.iter().any(|k| k == id))
+                {
+                    continue;
+                }
+                deletes.push(relationship_id);
+            }
+            drop(rows);
+            drop(stmt);
+            for relationship_id in deletes {
+                transaction.execute(
+                    "DELETE FROM relationships WHERE relationship_id = ?1",
+                    [relationship_id],
+                )?;
+            }
+            let _ = now;
+            transaction.commit()?;
+            Ok(applied)
+        })
+        .await
+    }
+
     /// None is confirmed absence from a scoped owner read, never a timeout,
     /// malformed payload or permission error. A stale result has NO effects.
     pub async fn apply_cache_memory(
@@ -434,4 +585,177 @@ fn enqueue(
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod relation_tests {
+    use super::*;
+    use crate::sync::OwnerRelation;
+    use serde_json::json;
+    use tempfile::TempDir;
+
+    fn memory(id: &str) -> Value {
+        json!({
+            "id": id,
+            "space_id": "default",
+            "content": format!("# {id}"),
+            "labels": [],
+            "type": "Memory"
+        })
+    }
+
+    fn link(
+        id: &str,
+        from: &str,
+        to: &str,
+        kind: &str,
+        status: &str,
+        space: &str,
+    ) -> OwnerRelation {
+        let value = json!({
+            "id": id,
+            "source_memory_id": from,
+            "target_memory_id": to,
+            "relation_type": kind,
+            "status": status,
+            "source_space_id": space,
+            "target_space_id": space
+        });
+        OwnerRelation {
+            remote_id: id.to_owned(),
+            from_memory_id: from.to_owned(),
+            to_memory_id: to.to_owned(),
+            relation_type: kind.to_owned(),
+            value,
+        }
+    }
+
+    async fn seeded() -> (TempDir, Store, CacheReadRepair) {
+        let temp = TempDir::new().unwrap();
+        let store = Store::open(temp.path().join("state")).unwrap();
+        store
+            .enqueue_cache_repairs("owner", "default", vec!["m-focus".into()], false, 1_000)
+            .await
+            .unwrap();
+        let repair = store
+            .next_cache_repairs("owner", 1_000, 1)
+            .await
+            .unwrap()
+            .pop()
+            .expect("queued repair");
+        assert!(store
+            .apply_cache_memory(repair.clone(), Some(memory("m-focus")), 1_000)
+            .await
+            .unwrap());
+        for peer in ["m-peer-a", "m-peer-b"] {
+            store
+                .enqueue_cache_repairs("owner", "default", vec![peer.into()], false, 1_000)
+                .await
+                .unwrap();
+        }
+        for _ in 0..2 {
+            let row = store
+                .next_cache_repairs("owner", 1_000, 4)
+                .await
+                .unwrap()
+                .into_iter()
+                .next()
+                .expect("peer repair");
+            assert!(store
+                .apply_cache_memory(row.clone(), Some(memory(&row.memory_id)), 1_000)
+                .await
+                .unwrap());
+        }
+        (temp, store, repair)
+    }
+
+    async fn rows(store: &Store) -> Vec<(String, String)> {
+        store
+            .relation_rows_for_test("owner", "m-focus")
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn owner_links_are_upserted_and_disappear_when_withdrawn() {
+        let (_temp, store, repair) = seeded().await;
+        assert!(rows(&store).await.is_empty());
+
+        let applied = store
+            .apply_cache_relations(
+                &repair,
+                vec![
+                    link(
+                        "rel-1",
+                        "m-focus",
+                        "m-peer-a",
+                        "depends_on",
+                        "active",
+                        "default",
+                    ),
+                    link(
+                        "rel-2", "m-peer-b", "m-focus", "supports", "active", "default",
+                    ),
+                ],
+                2_000,
+            )
+            .await
+            .unwrap();
+        assert_eq!(applied, 2);
+        let present = rows(&store).await;
+        assert_eq!(present.len(), 2);
+        assert!(present
+            .iter()
+            .any(|(kind, json)| kind == "MEMORY_RELATES_TO" && json.contains("\"depends_on\"")));
+
+        // Owner withdraws one link: the stale row must go, the other stays.
+        store
+            .apply_cache_relations(
+                &repair,
+                vec![link(
+                    "rel-2", "m-peer-b", "m-focus", "supports", "active", "default",
+                )],
+                3_000,
+            )
+            .await
+            .unwrap();
+        let present = rows(&store).await;
+        assert_eq!(present.len(), 1);
+        assert!(present[0].1.contains("supports"));
+    }
+
+    #[tokio::test]
+    async fn a_newer_invalidation_blocks_the_older_link_write() {
+        let (_temp, store, repair) = seeded().await;
+        store
+            .apply_cache_relations(
+                &repair,
+                vec![link(
+                    "rel-1",
+                    "m-focus",
+                    "m-peer-a",
+                    "depends_on",
+                    "active",
+                    "default",
+                )],
+                2_000,
+            )
+            .await
+            .unwrap();
+        assert_eq!(rows(&store).await.len(), 1);
+
+        // A newer invalidation of the same memory must win over the read that
+        // started before it: the older result applies nothing, including
+        // deletions.
+        store
+            .enqueue_cache_repairs("owner", "default", vec!["m-focus".into()], true, 2_500)
+            .await
+            .unwrap();
+        let applied = store
+            .apply_cache_relations(&repair, Vec::new(), 3_000)
+            .await
+            .unwrap();
+        assert_eq!(applied, 0);
+        assert_eq!(rows(&store).await.len(), 1);
+    }
 }

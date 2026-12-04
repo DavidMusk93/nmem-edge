@@ -130,22 +130,60 @@ impl CacheSynchronizer {
         for kind in [TransportKind::Tailscale, TransportKind::Cloudflare] {
             let result = match self.session(kind).await {
                 Ok(session) => {
-                    self.remote
+                    let memory = self
+                        .remote
                         .cache_memory(kind, &session, &repair.memory_id, &repair.space_id)
-                        .await
+                        .await;
+                    (Some(session), memory)
                 }
-                Err(error) => Err(error),
+                Err(error) => (None, Err(error)),
             };
             match result {
-                Ok(memory) => {
-                    return Ok(self.store.apply_cache_memory(repair, memory, now).await?)
+                (Some(session), Ok(memory)) => {
+                    let applied = self
+                        .store
+                        .apply_cache_memory(repair.clone(), memory, now)
+                        .await?;
+                    if !applied {
+                        return Ok(false);
+                    }
+                    // Links are repaired per memory: the bulk export's
+                    // relationship family can lag behind the owner's live
+                    // links, and a memory write is exactly when that shows.
+                    match self
+                        .remote
+                        .cache_relations(kind, &session, &repair.memory_id, &repair.space_id)
+                        .await
+                    {
+                        Ok(Some(relations)) => {
+                            self.store
+                                .apply_cache_relations(&repair, relations, now)
+                                .await?;
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            // Link repair is best-effort: the body is already
+                            // applied and the queue entry is spent, so a schema
+                            // drift here must not turn a good repair into a
+                            // retry storm. The next write repairs the links.
+                            self.invalidate(kind).await;
+                            eprintln!(
+                                "nmem-edge cache_read_relations_error: {} ({})",
+                                error, repair.memory_id
+                            );
+                        }
+                    }
+                    return Ok(true);
                 }
-                Err(error) => {
+                (_, Err(error)) => {
                     self.invalidate(kind).await;
                     if !error.is_unavailable() {
                         return Err(error.into());
                     }
                     last = error;
+                }
+                (None, Ok(_)) => {
+                    last = RemoteError::protocol("owner session vanished mid-repair");
                 }
             }
         }

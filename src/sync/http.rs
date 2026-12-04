@@ -18,7 +18,7 @@ use super::compatibility::{
 use super::merge::sha256_hex;
 use super::state::{EventStreamOwner, RefreshHints};
 use super::transport::{TransportFailure, TransportKind};
-use super::{EffectResult, RemoteEffect, RemoteError, RemoteReplica, RemoteSession};
+use super::{EffectResult, OwnerRelation, RemoteEffect, RemoteError, RemoteReplica, RemoteSession};
 
 const API_KEY_HEADER: &str = "x-nmem-api-key";
 const SESSION_HEADER: &str = "mcp-session-id";
@@ -27,6 +27,10 @@ const MAX_EXPORT_BYTES: usize = 512 * 1024 * 1024;
 const MAX_EVENT_FRAME_BYTES: usize = 64 * 1024;
 const EVENT_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 const MIN_EXPORT_TIMEOUT: Duration = Duration::from_secs(300);
+/// `memory_relation_list` accepts at most 200 links per call.
+const RELATION_LIST_LIMIT: usize = 200;
+/// Storage family for user/agent-curated Memory-to-Memory links.
+pub(crate) const SEMANTIC_RELATION_FAMILY: &str = "MEMORY_RELATES_TO";
 
 #[derive(Clone)]
 struct RemoteEndpoint {
@@ -655,6 +659,30 @@ impl RemoteReplica for HttpRemoteReplica {
         Ok(tool_text_payload(&response))
     }
 
+    async fn cache_relations(
+        &self,
+        transport: TransportKind,
+        session: &RemoteSession,
+        memory_id: &str,
+        space_id: &str,
+    ) -> Result<Option<Vec<OwnerRelation>>, RemoteError> {
+        let result = self
+            .gateway_call(
+                transport,
+                session,
+                "memory_relation_list",
+                &json!({"memory_id": memory_id, "limit": RELATION_LIST_LIMIT}),
+            )
+            .await?;
+        if result["isError"] == true {
+            // A domain error is not proof of anything; keep the existing links.
+            return Ok(None);
+        }
+        let payload = mcp_tool_payload(&result)
+            .ok_or_else(|| RemoteError::protocol("owner relation list has no payload"))?;
+        parse_relation_list(&payload, memory_id, space_id).map(Some)
+    }
+
     async fn apply(
         &self,
         session: &RemoteSession,
@@ -902,6 +930,72 @@ fn parse_mcp_body(bytes: &[u8]) -> Result<Value, RemoteError> {
 
 /// Extracts the JSON payload a remote tool returned, preferring structured
 /// content and falling back to the text content block.
+/// Validate one owner `memory_relation_list` payload and normalise its rows.
+///
+/// Only active links whose two endpoints live in the requested Space are kept:
+/// a cross-Space row would leak an identifier the lane cannot read, and a
+/// deleted/suggested row must not become a local edge.
+pub(crate) fn parse_relation_list(
+    payload: &Value,
+    memory_id: &str,
+    space_id: &str,
+) -> Result<Vec<OwnerRelation>, RemoteError> {
+    if payload["memory_id"] != memory_id {
+        return Err(RemoteError::protocol(
+            "owner relation list belongs to another memory",
+        ));
+    }
+    let rows = payload["relations"]
+        .as_array()
+        .ok_or_else(|| RemoteError::protocol("owner relation list has no rows"))?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        if row["status"].as_str() != Some("active") {
+            continue;
+        }
+        if row["source_space_id"].as_str() != Some(space_id)
+            || row["target_space_id"].as_str() != Some(space_id)
+        {
+            continue;
+        }
+        let (Some(from), Some(to)) = (
+            row["source_memory_id"].as_str().filter(|id| !id.is_empty()),
+            row["target_memory_id"].as_str().filter(|id| !id.is_empty()),
+        ) else {
+            continue;
+        };
+        if from != memory_id && to != memory_id {
+            continue;
+        }
+        let Some(relation_type) = row["relation_type"].as_str().filter(|t| !t.is_empty()) else {
+            continue;
+        };
+        // Keep the export shape so a reader cannot tell replica-written rows
+        // from imported ones: family outside, specific type in properties.
+        let mut value = row.clone();
+        if !value["properties"].is_object() {
+            value["properties"] = json!({});
+        }
+        value["properties"]["relation_type"] = json!(relation_type);
+        value["properties"]["status"] = json!("active");
+        let digest_source = serde_json::to_string(&value)
+            .map_err(|error| RemoteError::protocol(format!("relation row JSON: {error}")))?;
+        let remote_id = row["id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("rel_{}", &sha256_hex(digest_source.as_bytes())[..32]));
+        out.push(OwnerRelation {
+            remote_id,
+            from_memory_id: from.to_owned(),
+            to_memory_id: to.to_owned(),
+            relation_type: relation_type.to_owned(),
+            value,
+        });
+    }
+    Ok(out)
+}
+
 fn tool_text_payload(response: &Value) -> Option<Value> {
     if let Some(structured) = response.pointer("/result/structuredContent") {
         if !structured.is_null() {
@@ -984,6 +1078,48 @@ fn remote_export_error(error: StoreError) -> RemoteError {
         RemoteError::compatibility(format!("remote export: {error}"))
     } else {
         RemoteError::protocol(format!("remote export: {error}"))
+    }
+}
+
+#[cfg(test)]
+mod relation_tests {
+    use super::*;
+
+    fn payload(rows: Value) -> Value {
+        json!({"memory_id": "m-focus", "relations": rows})
+    }
+
+    #[test]
+    fn only_active_same_space_links_are_kept() {
+        let rows = json!([
+            {"id":"rel-a","source_memory_id":"m-focus","target_memory_id":"m-peer",
+             "relation_type":"depends_on","status":"active",
+             "source_space_id":"default","target_space_id":"default"},
+            {"id":"rel-b","source_memory_id":"m-focus","target_memory_id":"m-gone",
+             "relation_type":"depends_on","status":"deleted",
+             "source_space_id":"default","target_space_id":"default"},
+            {"id":"rel-c","source_memory_id":"m-focus","target_memory_id":"m-secret",
+             "relation_type":"depends_on","status":"active",
+             "source_space_id":"default","target_space_id":"private"},
+            {"id":"rel-d","source_memory_id":"m-other","target_memory_id":"m-third",
+             "relation_type":"depends_on","status":"active",
+             "source_space_id":"default","target_space_id":"default"}
+        ]);
+        let links = parse_relation_list(&payload(rows), "m-focus", "default").unwrap();
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].remote_id, "rel-a");
+        assert_eq!(links[0].relation_type, "depends_on");
+        // Export shape: the family lives outside, the specific type inside.
+        assert_eq!(links[0].value["properties"]["relation_type"], "depends_on");
+        assert_eq!(links[0].value["properties"]["status"], "active");
+    }
+
+    #[test]
+    fn a_payload_for_another_memory_is_rejected() {
+        let rows = json!([]);
+        let mut body = payload(rows);
+        body["memory_id"] = json!("m-somewhere-else");
+        assert!(parse_relation_list(&body, "m-focus", "default").is_err());
     }
 }
 

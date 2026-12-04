@@ -1230,7 +1230,7 @@ fn import_object(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn import_relationship(
+pub(crate) fn import_relationship(
     transaction: &Transaction<'_>,
     remote_identity: &str,
     remote_id: &str,

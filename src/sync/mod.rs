@@ -202,6 +202,34 @@ pub trait RemoteReplica: Send + Sync {
     ) -> Result<Option<Value>, RemoteError> {
         Ok(None)
     }
+
+    /// Fetches the owner's explicit semantic links for one memory.
+    ///
+    /// The bulk export's relationship family can lag behind the owner's live
+    /// links, so read-repair pulls them per memory instead of waiting a day.
+    /// Default: unsupported (callers keep their existing rows).
+    async fn cache_relations(
+        &self,
+        _transport: TransportKind,
+        _session: &RemoteSession,
+        _memory_id: &str,
+        _space_id: &str,
+    ) -> Result<Option<Vec<OwnerRelation>>, RemoteError> {
+        Ok(None)
+    }
+}
+
+/// One explicit semantic link as the owner reports it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OwnerRelation {
+    /// Owner relationship identity; falls back to a content digest.
+    pub remote_id: String,
+    pub from_memory_id: String,
+    pub to_memory_id: String,
+    /// Specific type such as `depends_on` (not the storage family name).
+    pub relation_type: String,
+    /// Canonical value stored with the row.
+    pub value: Value,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
