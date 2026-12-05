@@ -395,6 +395,16 @@ impl OstoreClient {
     /// request inside that window and makes progress monotonic. When the size is
     /// unknown, windows are requested until one comes back short.
     pub async fn get_resumable(&self, path: &str) -> Result<Vec<u8>, OstoreError> {
+        self.get_resumable_with(path, |_| {}).await
+    }
+
+    /// Same, reporting cumulative bytes after every window so a long bootstrap is
+    /// visible in `/debug/ostore` instead of looking frozen.
+    pub async fn get_resumable_with<F: FnMut(u64)>(
+        &self,
+        path: &str,
+        mut progress: F,
+    ) -> Result<Vec<u8>, OstoreError> {
         let window: u64 = 2 * 1024 * 1024;
         let total = match self.length(path).await? {
             Some(length) if length > 0 => Some(length),
@@ -422,6 +432,7 @@ impl OstoreClient {
                     let received = bytes.len() as u64;
                     body.extend_from_slice(&bytes);
                     attempts = 0;
+                    progress(body.len() as u64);
                     if total.is_none() && received < end - start + 1 {
                         return Ok(body);
                     }
@@ -836,7 +847,13 @@ impl OstoreLane {
             .unwrap_or_else(|| format!("nmem-export-{base}.zip"));
         let zip = self
             .client
-            .get_resumable(&format!("{dir}/{zip_name}"))
+            .get_resumable_with(&format!("{dir}/{zip_name}"), |done| {
+                // visible while the transfer runs; `bytes_fetched` is settled
+                // once the whole tick succeeds
+                self.set(|status| {
+                    status.last_outcome = Some(format!("bootstrap downloading {done} bytes"));
+                });
+            })
             .await?;
         bytes += zip.len() as u64;
         if let Some(expected) = meta.get("zip_sha256").and_then(Value::as_str) {
