@@ -13,6 +13,8 @@
 use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
 use serde_json::Value;
 
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use super::import::{deterministic_edge_id, parse_timestamp_millis};
 use super::schema;
 use super::{canonicalize_json, search, sha256_hex, Store, StoreError};
@@ -20,8 +22,21 @@ use super::{canonicalize_json, search, sha256_hex, Store, StoreError};
 /// Metadata keys owned by the ostore lane.
 pub const CURSOR_KEY: &str = "ostore_cursor";
 pub const BASE_KEY: &str = "ostore_base";
+/// When the lane last applied anything, in epoch milliseconds.
+///
+/// Snapshot directory names come from the owner's clock and carry no zone, so
+/// they cannot be converted to an instant. Readers that want "how current is
+/// this replica" must use this stamp instead.
+pub const APPLIED_AT_KEY: &str = "ostore_applied_at_unix_ms";
 
 const TOMBSTONE_RETENTION_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+
+fn now_unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or_default()
+}
 
 /// One node record from a delta pack (`nodes/<Type>.jsonl`).
 #[derive(Clone, Debug)]
@@ -78,11 +93,13 @@ impl DeltaOutcome {
 }
 
 /// Snapshot of what the lane has applied, for `/debug/ostore`.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize)]
 pub struct DeltaCursor {
     pub cursor: Option<String>,
     pub base: Option<String>,
     pub objects: u64,
+    /// Epoch milliseconds of the last applied pack or bootstrap.
+    pub applied_at_unix_ms: Option<i64>,
 }
 
 impl Store {
@@ -105,6 +122,11 @@ impl Store {
             let outcome = apply_batch(&transaction, &remote_identity, &batch)?;
             if !batch.cursor.is_empty() {
                 schema::set_metadata_text(&transaction, CURSOR_KEY, &batch.cursor)?;
+                schema::set_metadata_text(
+                    &transaction,
+                    APPLIED_AT_KEY,
+                    &now_unix_ms().to_string(),
+                )?;
             }
             transaction.commit()?;
             Ok(outcome)
@@ -127,6 +149,7 @@ impl Store {
                 connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
             super::require_current_process(&transaction, inner.process_generation)?;
             schema::set_metadata_text(&transaction, CURSOR_KEY, &cursor)?;
+            schema::set_metadata_text(&transaction, APPLIED_AT_KEY, &now_unix_ms().to_string())?;
             if let Some(base) = base {
                 schema::set_metadata_text(&transaction, BASE_KEY, &base)?;
             }
@@ -156,6 +179,7 @@ impl Store {
                 cursor: read(CURSOR_KEY)?,
                 base: read(BASE_KEY)?,
                 objects: u64::try_from(objects).unwrap_or_default(),
+                applied_at_unix_ms: read(APPLIED_AT_KEY)?.and_then(|v| v.parse().ok()),
             })
         })
         .await
@@ -783,6 +807,33 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(labels, vec!["beta".to_string()], "labels are replaced");
+    }
+
+    #[tokio::test]
+    async fn cursor_and_apply_stamp_advance_together() {
+        let (_temp, store) = store().await;
+        seed(&store, memory("m1", "body", &["alpha"])).await;
+        let before = now_unix_ms();
+        store
+            .apply_delta(
+                IDENTITY,
+                batch_from_entries(
+                    "20261206-000137",
+                    "ostore:20261206-000137",
+                    vec![object(memory("m1", "new body", &["alpha"]))],
+                    vec![],
+                    vec![],
+                ),
+            )
+            .await
+            .unwrap();
+        let cursor = store.ostore_cursor().await.unwrap();
+        assert_eq!(cursor.cursor.as_deref(), Some("20261206-000137"));
+        let applied = cursor.applied_at_unix_ms.expect("apply stamp");
+        assert!(
+            applied >= before,
+            "apply stamp must be a real instant, not the owner's local clock: {applied} < {before}"
+        );
     }
 
     #[tokio::test]
