@@ -36,3 +36,12 @@ branches.
   `/healthz`, `/readyz`, `/metrics`, and `/debug/*`.
 - The systemd unit runs as the unprivileged `nmem-edge` account with a strict
   sandbox; see `nmem-edge.service`.
+
+## ostore delta lane credentials
+
+`NMEM_EDGE_OSTORE_CREDENTIAL_FILE` must be mode 0600 and owned by the service user; the
+lane refuses a looser file at startup. `NMEM_EDGE_OSTORE_NOTIFY_TOKEN_FILE` follows the
+same rule, and the notification endpoint is disabled (`404`) when it is not configured,
+so an unauthenticated caller can never trigger work. The object-store token should be a
+read-only, prefix-scoped capability (`perm: ro`, `prefixes: ["nmem"]`), not the root
+token. Plaintext object-store URLs are rejected unless they point at `127.0.0.1`.

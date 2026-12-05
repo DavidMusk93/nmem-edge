@@ -62,7 +62,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
 async fn serve(args: Arguments) -> Result<(), Box<dyn Error>> {
     args.require_empty()?;
-    let config = EdgeConfig::from_env()?;
+    let mut config = EdgeConfig::from_env()?;
     let listen_addrs = config.listen_addrs.clone();
     let mut service = McpService::production(config.clone())?;
     let worker = if config.owner_gateway() || config.remote_writes_enabled {
@@ -98,6 +98,13 @@ async fn serve(args: Arguments) -> Result<(), Box<dyn Error>> {
             let identity = config.remote_identity.clone().ok_or(
                 "NMEM_EDGE_OSTORE_* requires NMEM_EDGE_REMOTE_IDENTITY so delta                  aliases land in the same namespace as the archive import",
             )?;
+            // With a delta lane the daily full export is only a repair path: the
+            // lane bootstraps from the owner's own base snapshots, so the owner
+            // no longer has to run a Kuzu full scan once a day. An operator who
+            // sets the interval explicitly keeps their value.
+            if std::env::var_os("NMEM_EDGE_REMOTE_SYNC_INTERVAL_SECONDS").is_none() {
+                config.remote_sync_interval = std::time::Duration::from_secs(30 * 24 * 60 * 60);
+            }
             let notify = OstoreSettings::notify_token()?;
             let client = OstoreClient::new(settings)?;
             let lane = Arc::new(OstoreLane::new(client, store, identity, notify));

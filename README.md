@@ -46,6 +46,24 @@ not provide a complete CDC log. IDs and continuation cursors commit together;
 failed reads and process restarts retain the work. A newer invalidation prevents
 an older response from clearing its task.
 
+### Delta sync through an object store
+
+The steady-state freshness path is a **record-level delta lane** that does not contact
+the owner at all: the owner's backup tool publishes only the records that changed into
+an object store (`delta/<ts>/`, 5–40 KB per run, committed atomically), the edge pulls
+those packs and applies them as canonical rows, label rows, edges, search projections
+and tombstones in one transaction. A notification (`POST /internal/ostore/notify`) wakes
+the lane as soon as a pack lands; polling is the fallback. The 18.6 MB daily export is
+then only a repair path — weekly bases are imported from the object store, and the
+full-export interval is pushed out to 30 days when the lane is configured. See
+[docs/ostore-sync.md](docs/ostore-sync.md).
+
+```text
+owner backup run -> delta/<ts>/records.jsonl.gz ──▶ ostore lane
+                 -> base/<ts>/nmem-export.zip   ──▶ Store::apply_delta / import_archive
+   webhook ──────────────────────────────────────▶ POST /internal/ostore/notify
+```
+
 Full export is a fallback (`NMEM_EDGE_REMOTE_SYNC_INTERVAL_SECONDS=86400`).
 The persistent attempt clock limits it to once per rolling 24 hours even after
 failure or restart; shorter settings are clamped. An independent worker prevents
@@ -91,6 +109,7 @@ MCP client -> authenticated session -> pinned schema + Space guard -> owner MCP
 
 owner write -> durable target -> scoped owner read -> fenced cache + search update
 record window / Timeline -> durable ids + cursor -> targeted reads
+object store deltas -> record apply + tombstones -> cursor (freshness, no owner read)
 daily attempt cap -> independent full fallback -> durable full backup clock
 ```
 
