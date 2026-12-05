@@ -1,5 +1,6 @@
 mod cache;
 mod cache_incremental;
+mod delta;
 mod enrichment;
 mod import;
 mod migration;
@@ -10,6 +11,9 @@ mod query;
 pub use cache::CacheCheckpoint;
 pub use cache_incremental::{
     CacheReadRepair, CacheRepairStatus, DiscoveryCheckpoint, DiscoveryPage,
+};
+pub use delta::{
+    DeltaBatch, DeltaCursor, DeltaDeletion, DeltaObject, DeltaOutcome, DeltaRelationship,
 };
 pub(crate) use import::parse_timestamp_millis;
 mod schema;

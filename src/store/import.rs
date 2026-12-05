@@ -1395,7 +1395,7 @@ fn imported_type(path: &str) -> &'static str {
     }
 }
 
-pub(super) fn deterministic_edge_id(remote_identity: &str, kind: &str, remote_id: &str) -> String {
+pub(crate) fn deterministic_edge_id(remote_identity: &str, kind: &str, remote_id: &str) -> String {
     let digest = sha256_hex(format!("{remote_identity}\0{kind}\0{remote_id}").as_bytes());
     format!("edge_{}", &digest[..32])
 }

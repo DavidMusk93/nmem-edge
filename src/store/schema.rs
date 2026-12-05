@@ -485,6 +485,24 @@ pub(crate) fn metadata_i64(connection: &Connection, key: &str) -> Result<i64, St
         .map_err(|_| StoreError::Corrupt(format!("invalid integer metadata key {key}")))
 }
 
+pub(crate) fn set_metadata_text(
+    connection: &Connection,
+    key: &str,
+    value: &str,
+) -> Result<(), StoreError> {
+    let changed = connection.execute(
+        "UPDATE store_metadata SET value = ?2 WHERE key = ?1",
+        rusqlite::params![key, value],
+    )?;
+    if changed == 0 {
+        connection.execute(
+            "INSERT INTO store_metadata(key, value) VALUES(?1, ?2)",
+            rusqlite::params![key, value],
+        )?;
+    }
+    Ok(())
+}
+
 pub(crate) fn set_metadata_i64(
     connection: &Connection,
     key: &str,
