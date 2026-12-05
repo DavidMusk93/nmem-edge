@@ -29,6 +29,7 @@ use crate::observability::{
     ToolOutcome, TransportStatus,
 };
 use crate::store::{Store, StoreError};
+use crate::sync::ostore::OstoreHandle;
 use crate::sync::worker::{RuntimeTransportStatus, SyncRuntimeStatus};
 use crate::tools::{AiProvider, OpenAiProvider, ToolRegistry, UnavailableAiProvider};
 use passport::{attach_capability_passport, capability_passport};
@@ -171,6 +172,7 @@ pub(super) struct AppState {
     metrics: Metrics,
     store: Option<Store>,
     sync_status: SyncRuntimeStatus,
+    ostore: Option<OstoreHandle>,
     local_principal_allowed: bool,
 }
 
@@ -230,6 +232,7 @@ impl McpService {
         let local_principal_allowed = config.permits_local_principal_on(config.listen_addrs[0]);
         Ok(Self {
             state: AppState {
+                ostore: None,
                 config,
                 auth,
                 sessions,
@@ -315,6 +318,8 @@ impl McpService {
             .route("/healthz", get(healthz))
             .route("/readyz", get(readyz))
             .route("/metrics", get(metrics))
+            .route("/internal/ostore/notify", post(ostore_notify))
+            .route("/debug/ostore", get(ostore_status))
             .route("/debug/sync", get(sync_status))
             .route("/debug/sync/events", get(sync_events))
             .route("/debug/sync/ui", get(sync_ui))
@@ -331,6 +336,81 @@ impl McpService {
         self.state.sync_status = status;
         self
     }
+
+    /// Attach the ostore delta lane: enables `/internal/ostore/notify` and
+    /// `/debug/ostore`.
+    pub fn with_ostore(mut self, handle: OstoreHandle) -> Self {
+        self.state.ostore = Some(handle);
+        self
+    }
+}
+
+/// `POST /internal/ostore/notify` — the object store (or the owner's backup
+/// run) tells the edge that a new delta was committed, so the lane does not have
+/// to wait for its poll interval. Disabled unless a notify token is configured:
+/// an unauthenticated endpoint that triggers work is not acceptable.
+async fn ostore_notify(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let Some(handle) = state.ostore.as_ref() else {
+        return response(
+            StatusCode::NOT_FOUND,
+            "application/json",
+            br#"{"error":"ostore lane is not enabled"}"#.to_vec(),
+            None,
+            None,
+        );
+    };
+    let presented = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "));
+    match handle.authorized(presented) {
+        None => response(
+            StatusCode::NOT_FOUND,
+            "application/json",
+            br#"{"error":"ostore notifications are not configured"}"#.to_vec(),
+            None,
+            None,
+        ),
+        Some(false) => response(
+            StatusCode::UNAUTHORIZED,
+            "application/json",
+            br#"{"error":"invalid notify token"}"#.to_vec(),
+            None,
+            None,
+        ),
+        Some(true) => {
+            handle.wake();
+            response(
+                StatusCode::ACCEPTED,
+                "application/json",
+                br#"{"accepted":true}"#.to_vec(),
+                None,
+                None,
+            )
+        }
+    }
+}
+
+async fn ostore_status(
+    State(state): State<AppState>,
+    connect: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Some(response) = status_auth_error(&state, connect, &headers) {
+        return response;
+    }
+    let Some(handle) = state.ostore.as_ref() else {
+        return response(
+            StatusCode::OK,
+            "application/json",
+            br#"{"enabled":false}"#.to_vec(),
+            None,
+            None,
+        );
+    };
+    let snapshot = handle.snapshot();
+    let body = serde_json::to_vec(&snapshot).unwrap_or_else(|_| b"{}".to_vec());
+    response(StatusCode::OK, "application/json", body, None, None)
 }
 
 async fn metrics(

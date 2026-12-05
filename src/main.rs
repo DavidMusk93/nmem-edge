@@ -19,6 +19,7 @@ use nmem_edge::operator::{
 use nmem_edge::shadow::{read_transcript, HttpMcpEndpoint, ShadowPolicy, ShadowRunner};
 use nmem_edge::store::{ImportLimits, ImportMode, PublicationFault, Store};
 use nmem_edge::sync::http::HttpRemoteReplica;
+use nmem_edge::sync::ostore::{OstoreClient, OstoreLane, OstoreSettings};
 use nmem_edge::sync::state::{ConflictChoice, ConflictResolutionOutcome};
 use nmem_edge::sync::transport::{CircuitConfig, TransportKind, TransportPool};
 use nmem_edge::sync::worker::SyncWorker;
@@ -34,6 +35,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     match command.as_str() {
         "serve" => serve(parsed).await?,
         "bootstrap" => bootstrap(parsed).await?,
+        "ostore-sync" => ostore_sync(parsed).await?,
         "import-python-spool" => import_python_spool(parsed).await?,
         "backup" => backup(parsed).await?,
         "verify-store" => verify_store(parsed).await?,
@@ -88,6 +90,23 @@ async fn serve(args: Arguments) -> Result<(), Box<dyn Error>> {
     } else {
         None
     };
+    let ostore_lane = match OstoreSettings::from_env()? {
+        Some(settings) => {
+            let store = service
+                .store()
+                .ok_or("the ostore lane needs the production store")?;
+            let identity = config.remote_identity.clone().ok_or(
+                "NMEM_EDGE_OSTORE_* requires NMEM_EDGE_REMOTE_IDENTITY so delta                  aliases land in the same namespace as the archive import",
+            )?;
+            let notify = OstoreSettings::notify_token()?;
+            let client = OstoreClient::new(settings)?;
+            let lane = Arc::new(OstoreLane::new(client, store, identity, notify));
+            lane.refresh_status().await;
+            service = service.with_ostore(lane.handle());
+            Some(lane)
+        }
+        None => None,
+    };
     let mut listeners = Vec::with_capacity(listen_addrs.len());
     for listen_addr in listen_addrs {
         let listener = tokio::net::TcpListener::bind(listen_addr)
@@ -100,8 +119,14 @@ async fn serve(args: Arguments) -> Result<(), Box<dyn Error>> {
             })?;
         listeners.push((listen_addr, listener));
     }
-    let sync_exit = worker.map(start_sync_worker).transpose()?;
-    supervise_server(serve_listeners(listeners, service), sync_exit).await?;
+    let mut exits = Vec::new();
+    if let Some(worker) = worker {
+        exits.push(start_sync_worker(worker)?);
+    }
+    if let Some(lane) = ostore_lane {
+        exits.push(start_ostore_worker(lane));
+    }
+    supervise_server(serve_listeners(listeners, service), exits).await?;
     Ok(())
 }
 
@@ -155,28 +180,69 @@ fn start_sync_worker(
     Ok(exit_rx)
 }
 
+fn start_ostore_worker(lane: Arc<OstoreLane>) -> oneshot::Receiver<Result<(), String>> {
+    // Small payloads, but keep the lane off Axum's allocator lanes and isolated
+    // from the multi-thread runtime, like the snapshot worker.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("ostore runtime");
+    let (exit_tx, exit_rx) = oneshot::channel();
+    std::thread::Builder::new()
+        .name("nmem-edge-ostore".to_string())
+        .spawn(move || {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                runtime.block_on(lane.run());
+            }));
+            let _ = exit_tx.send(Ok(()));
+        })
+        .expect("ostore thread");
+    exit_rx
+}
+
 async fn supervise_server<F>(
     server: F,
-    sync_exit: Option<oneshot::Receiver<Result<(), String>>>,
+    workers: Vec<oneshot::Receiver<Result<(), String>>>,
 ) -> io::Result<()>
 where
     F: Future<Output = io::Result<()>>,
 {
-    let Some(mut sync_exit) = sync_exit else {
+    if workers.is_empty() {
         return server.await;
-    };
+    }
     tokio::pin!(server);
     tokio::select! {
         result = &mut server => result,
-        result = &mut sync_exit => {
-            let message = match result {
-                Ok(Ok(())) => "synchronization worker exited unexpectedly".to_string(),
+        result = futures_util::future::select_all(workers) => {
+            let message = match result.0 {
+                Ok(Ok(())) => "a background worker exited unexpectedly".to_string(),
                 Ok(Err(error)) => error,
-                Err(error) => format!("synchronization worker status channel closed: {error}"),
+                Err(error) => format!("background worker status channel closed: {error}"),
             };
             Err(io::Error::other(message))
         }
     }
+}
+
+/// One-shot delta pull, for operators and for validating a deployment without
+/// waiting for the notification or the poll interval.
+async fn ostore_sync(args: Arguments) -> Result<(), Box<dyn Error>> {
+    args.require_empty()?;
+    let config = EdgeConfig::from_env()?;
+    let settings = OstoreSettings::from_env()?.ok_or("NMEM_EDGE_OSTORE_URL is not set")?;
+    let identity = config
+        .remote_identity
+        .clone()
+        .ok_or("NMEM_EDGE_REMOTE_IDENTITY is not set")?;
+    let store = Store::open(&config.state_root)?;
+    let client = OstoreClient::new(settings)?;
+    let notify = OstoreSettings::notify_token()?;
+    let lane = OstoreLane::new(client, store, identity, notify);
+    lane.refresh_status().await;
+    let report = lane.tick().await?;
+    lane.refresh_status().await;
+    println!("{}", serde_json::to_string(&report)?);
+    Ok(())
 }
 
 async fn bootstrap(mut args: Arguments) -> Result<(), Box<dyn Error>> {
@@ -554,7 +620,8 @@ impl Arguments {
 
 fn print_help() {
     println!(
-        "nmem-edge modes:\n  serve\n  bootstrap --archive PATH --remote-identity ID\n  import-python-spool --source PATH --pass initial|final --remote-identity ID [--default-space ID]\n  backup --destination PATH\n  verify-store\n  shadow-replay --transcript PATH --production-url URL --shadow-url URL --report PATH [--production-read-credential-file PATH]\n  authorize-activation --target ID --confirm-target ID --remote-identity ID --source-spool PATH --source-identity-digest SHA256 --source-high-water N --row-state-digest SHA256 [--enable-remote-writes]\n  authorize-remote-writes --target ID --confirm-target ID --remote-identity ID\n  rollback-check --phase pre-write|post-write --target ID --confirm-target ID\n  conflict-list [--limit N]\n  conflict-review --conflict-id ID\n  conflict-preview --conflict-id ID --choice local|remote\n  conflict-apply --preview-id ID --confirm-preview ID --target ID --confirm-target ID\n  version"
+        "nmem-edge modes:\n  serve\n  bootstrap --archive PATH --remote-identity ID
+  ostore-sync            # one delta pull from NMEM_EDGE_OSTORE_URL, prints a JSON report\n  import-python-spool --source PATH --pass initial|final --remote-identity ID [--default-space ID]\n  backup --destination PATH\n  verify-store\n  shadow-replay --transcript PATH --production-url URL --shadow-url URL --report PATH [--production-read-credential-file PATH]\n  authorize-activation --target ID --confirm-target ID --remote-identity ID --source-spool PATH --source-identity-digest SHA256 --source-high-water N --row-state-digest SHA256 [--enable-remote-writes]\n  authorize-remote-writes --target ID --confirm-target ID --remote-identity ID\n  rollback-check --phase pre-write|post-write --target ID --confirm-target ID\n  conflict-list [--limit N]\n  conflict-review --conflict-id ID\n  conflict-preview --conflict-id ID --choice local|remote\n  conflict-apply --preview-id ID --confirm-preview ID --target ID --confirm-target ID\n  version"
     );
 }
 
@@ -574,7 +641,7 @@ mod tests {
             .send(Err("simulated synchronization panic".to_string()))
             .unwrap();
 
-        let error = supervise_server(pending::<io::Result<()>>(), Some(exit_rx))
+        let error = supervise_server(pending::<io::Result<()>>(), vec![exit_rx])
             .await
             .unwrap_err();
 

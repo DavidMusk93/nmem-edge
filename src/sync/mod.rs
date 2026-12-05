@@ -31,6 +31,7 @@ pub mod http;
 pub mod incremental;
 mod lanes;
 pub mod merge;
+pub mod ostore;
 pub mod progress;
 mod reconciler;
 mod recovery;

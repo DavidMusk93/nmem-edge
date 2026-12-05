@@ -59,7 +59,7 @@ pub struct DeltaBatch {
     pub deletions: Vec<DeltaDeletion>,
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize)]
 pub struct DeltaOutcome {
     pub generation: u64,
     pub inserted: u64,
