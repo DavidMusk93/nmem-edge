@@ -315,6 +315,139 @@ impl OstoreClient {
             .map_err(|error| OstoreError::Transport(error.to_string()))
     }
 
+    /// Body length from `HEAD`, or `None` when the server does not answer it.
+    pub async fn length(&self, path: &str) -> Result<Option<u64>, OstoreError> {
+        let response = self
+            .http
+            .head(self.url(path))
+            .bearer_auth(&self.settings.token)
+            .send()
+            .await
+            .map_err(|error| OstoreError::Transport(error.to_string()))?;
+        let status = response.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !status.is_success() {
+            return Ok(None);
+        }
+        Ok(response.content_length())
+    }
+
+    /// One ranged request; `Err` means "retry this window".
+    async fn range_once(&self, path: &str, start: u64, end: u64) -> Result<Vec<u8>, String> {
+        let response = self
+            .http
+            .get(self.url(path))
+            .bearer_auth(&self.settings.token)
+            .header(reqwest::header::RANGE, format!("bytes={start}-{end}"))
+            .send()
+            .await
+            .map_err(|error| error.to_string())?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Err("404".to_string());
+        }
+        if !response.status().is_success() {
+            return Err(format!("status {}", response.status()));
+        }
+        let bytes = response.bytes().await.map_err(|error| error.to_string())?;
+        Ok(bytes.to_vec())
+    }
+
+    /// Total size via `Content-Range` on a one-byte probe, retried: a proxy that
+    /// drops the first attempt must not force a single streamed download.
+    pub async fn probe_total(&self, path: &str) -> Result<Option<u64>, OstoreError> {
+        for attempt in 0..3 {
+            let response = self
+                .http
+                .get(self.url(path))
+                .bearer_auth(&self.settings.token)
+                .header(reqwest::header::RANGE, "bytes=0-0")
+                .send()
+                .await;
+            let Ok(response) = response else {
+                tokio::time::sleep(Duration::from_secs(1 << attempt)).await;
+                continue;
+            };
+            if response.status() == reqwest::StatusCode::NOT_FOUND {
+                return Ok(None);
+            }
+            if !response.status().is_success() {
+                tokio::time::sleep(Duration::from_secs(1 << attempt)).await;
+                continue;
+            }
+            let total = response
+                .headers()
+                .get(reqwest::header::CONTENT_RANGE)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.rsplit('/').next())
+                .and_then(|value| value.trim().parse::<u64>().ok());
+            return Ok(total);
+        }
+        Ok(None)
+    }
+
+    /// Download in `Range` windows and resume after a failure.
+    ///
+    /// An 18 MB object over a slow or proxied link is exactly where a single
+    /// streamed GET dies: a CDN cuts the response at its origin timeout and the
+    /// client sees a truncated body. Asking for a few MiB at a time keeps every
+    /// request inside that window and makes progress monotonic. When the size is
+    /// unknown, windows are requested until one comes back short.
+    pub async fn get_resumable(&self, path: &str) -> Result<Vec<u8>, OstoreError> {
+        let window: u64 = 2 * 1024 * 1024;
+        let total = match self.length(path).await? {
+            Some(length) if length > 0 => Some(length),
+            _ => self.probe_total(path).await?,
+        };
+        let mut body: Vec<u8> = Vec::new();
+        let mut attempts = 0_u32;
+        loop {
+            if total.is_some_and(|total| body.len() as u64 >= total) {
+                return Ok(body);
+            }
+            let start = body.len() as u64;
+            let end = match total {
+                Some(total) => (start + window - 1).min(total - 1),
+                None => start + window - 1,
+            };
+            match self.range_once(path, start, end).await {
+                Ok(bytes) if bytes.is_empty() => {
+                    if total.is_none() {
+                        return Ok(body);
+                    }
+                    attempts += 1;
+                }
+                Ok(bytes) => {
+                    let received = bytes.len() as u64;
+                    body.extend_from_slice(&bytes);
+                    attempts = 0;
+                    if total.is_none() && received < end - start + 1 {
+                        return Ok(body);
+                    }
+                    continue;
+                }
+                Err(reason) => {
+                    if reason == "404" {
+                        return Err(OstoreError::Status {
+                            status: 404,
+                            path: path.to_string(),
+                        });
+                    }
+                    attempts += 1;
+                }
+            }
+            if attempts >= 5 {
+                return Err(OstoreError::Transport(format!(
+                    "{path}: gave up at {}/{:?} bytes after {attempts} attempts",
+                    body.len(),
+                    total
+                )));
+            }
+            tokio::time::sleep(Duration::from_secs(1 << attempts)).await;
+        }
+    }
+
     pub async fn get_optional(&self, path: &str) -> Result<Option<Vec<u8>>, OstoreError> {
         match self.get(path).await {
             Ok(bytes) => Ok(Some(bytes)),
@@ -701,7 +834,10 @@ impl OstoreLane {
             .and_then(Value::as_str)
             .map(ToOwned::to_owned)
             .unwrap_or_else(|| format!("nmem-export-{base}.zip"));
-        let zip = self.client.get(&format!("{dir}/{zip_name}")).await?;
+        let zip = self
+            .client
+            .get_resumable(&format!("{dir}/{zip_name}"))
+            .await?;
         bytes += zip.len() as u64;
         if let Some(expected) = meta.get("zip_sha256").and_then(Value::as_str) {
             let digest = hex(&Sha256::digest(&zip));

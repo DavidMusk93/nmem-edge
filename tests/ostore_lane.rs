@@ -56,12 +56,77 @@ async fn fake_list(
     Json(json!({"entries": entries, "has_more": false, "total_count": entries.len()}))
 }
 
+/// Serves one ranged window after a deliberate failure, proving the resumable
+/// path makes progress instead of restarting.
+#[derive(Default)]
+struct RangeStore {
+    body: Vec<u8>,
+    failures_left: Mutex<u32>,
+    windows: Mutex<u32>,
+}
+
+async fn ranged_file(
+    State(state): State<Arc<RangeStore>>,
+    headers: axum::http::HeaderMap,
+) -> Result<axum::response::Response, StatusCode> {
+    let range = headers
+        .get(header::RANGE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("bytes="))
+        .map(|value| value.to_string());
+    let Some(range) = range else {
+        return Ok(axum::response::Response::new(axum::body::Body::from(
+            state.body.clone(),
+        )));
+    };
+    let mut parts = range.split('-');
+    let start: usize = parts
+        .next()
+        .unwrap_or("0")
+        .parse()
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    let end: usize = parts
+        .next()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(state.body.len() - 1);
+    *state.windows.lock().unwrap() += 1;
+    {
+        let mut failures = state.failures_left.lock().unwrap();
+        if *failures > 0 {
+            *failures -= 1;
+            return Err(StatusCode::BAD_GATEWAY);
+        }
+    }
+    let last = end.min(state.body.len() - 1);
+    let slice = state.body[start..=last].to_vec();
+    axum::response::Response::builder()
+        .status(StatusCode::PARTIAL_CONTENT)
+        .header(
+            header::CONTENT_RANGE,
+            format!("bytes {start}-{last}/{}", state.body.len()),
+        )
+        .body(axum::body::Body::from(slice))
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
 async fn fake_file(
     State(state): State<Arc<FakeStore>>,
     AxumPath(path): AxumPath<String>,
 ) -> Result<Vec<u8>, StatusCode> {
     state.hits.lock().unwrap().push(format!("get:{path}"));
     state.files.get(&path).cloned().ok_or(StatusCode::NOT_FOUND)
+}
+
+async fn serve_ranged(state: Arc<RangeStore>) -> SocketAddr {
+    let app = Router::new()
+        .route("/api/files/*path", get(ranged_file))
+        .with_state(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    address
 }
 
 async fn serve(state: Arc<FakeStore>) -> SocketAddr {
@@ -338,4 +403,47 @@ fn memory_body(store: &Store) -> String {
             |row| row.get::<_, String>(0),
         )
         .unwrap_or_default()
+}
+
+#[tokio::test]
+async fn resumable_download_survives_a_dropped_window() {
+    let payload: Vec<u8> = (0..5 * 1024 * 1024u32).map(|i| (i % 251) as u8).collect();
+    let fake = Arc::new(RangeStore {
+        body: payload.clone(),
+        failures_left: Mutex::new(1),
+        windows: Mutex::new(0),
+    });
+    let address = serve_ranged(fake.clone()).await;
+    let client = OstoreClient::new(settings(address)).unwrap();
+    let body = client
+        .get_resumable("nmem/v3/base/x/nmem-export.zip")
+        .await
+        .unwrap();
+    assert_eq!(body.len(), payload.len());
+    assert_eq!(body, payload);
+    assert!(
+        *fake.windows.lock().unwrap() >= 3,
+        "expected several range windows, got {}",
+        fake.windows.lock().unwrap()
+    );
+}
+
+#[tokio::test]
+async fn probe_reports_total_from_content_range() {
+    let payload: Vec<u8> = vec![7u8; 4096];
+    let fake = Arc::new(RangeStore {
+        body: payload.clone(),
+        failures_left: Mutex::new(0),
+        windows: Mutex::new(0),
+    });
+    let address = serve_ranged(fake).await;
+    let client = OstoreClient::new(settings(address)).unwrap();
+    assert_eq!(
+        client.length("x").await.unwrap(),
+        Some(0),
+        "auto-HEAD reports zero"
+    );
+    let probe = client.probe_total("x").await.unwrap();
+    println!("probe_total = {probe:?}");
+    assert_eq!(probe, Some(4096));
 }
