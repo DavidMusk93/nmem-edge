@@ -786,6 +786,13 @@ impl OstoreLane {
             }
             Err(error) => self.set(|status| status.last_error = Some(error.to_string())),
         }
+        let health = match &result {
+            Ok(_) => None,
+            Err(error) => Some(error.to_string()),
+        };
+        if let Err(error) = self.store.set_ostore_health(health.as_deref()).await {
+            eprintln!("nmem-edge ostore lane: could not record health: {error}");
+        }
         self.refresh_status().await;
         result
     }

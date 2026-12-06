@@ -28,6 +28,14 @@ pub const BASE_KEY: &str = "ostore_base";
 /// they cannot be converted to an instant. Readers that want "how current is
 /// this replica" must use this stamp instead.
 pub const APPLIED_AT_KEY: &str = "ostore_applied_at_unix_ms";
+/// Last time the lane *tried* to pull, and the error if that attempt failed.
+///
+/// Applied-time alone cannot tell "idle because nothing changed" from "broken":
+/// with a three-hourly owner cadence an idle-but-healthy replica ages past any
+/// short freshness window. These two keys make the difference visible to readers
+/// that only see the database.
+pub const LAST_ATTEMPT_KEY: &str = "ostore_last_attempt_unix_ms";
+pub const LAST_ERROR_KEY: &str = "ostore_last_error";
 
 const TOMBSTONE_RETENTION_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 
@@ -100,6 +108,10 @@ pub struct DeltaCursor {
     pub objects: u64,
     /// Epoch milliseconds of the last applied pack or bootstrap.
     pub applied_at_unix_ms: Option<i64>,
+    /// Epoch milliseconds of the last completed attempt, successful or not.
+    pub last_attempt_unix_ms: Option<i64>,
+    /// Last attempt's error, empty when it succeeded.
+    pub last_error: Option<String>,
 }
 
 impl Store {
@@ -159,6 +171,26 @@ impl Store {
         .await
     }
 
+    /// Record one lane attempt (success clears the error, failure keeps it).
+    pub async fn set_ostore_health(&self, error: Option<&str>) -> Result<(), StoreError> {
+        let error = error.map(ToOwned::to_owned);
+        self.run_blocking(move |inner| {
+            let mut connection = inner.connection()?;
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            super::require_current_process(&transaction, inner.process_generation)?;
+            schema::set_metadata_text(&transaction, LAST_ATTEMPT_KEY, &now_unix_ms().to_string())?;
+            schema::set_metadata_text(
+                &transaction,
+                LAST_ERROR_KEY,
+                error.as_deref().unwrap_or(""),
+            )?;
+            transaction.commit()?;
+            Ok(())
+        })
+        .await
+    }
+
     pub async fn ostore_cursor(&self) -> Result<DeltaCursor, StoreError> {
         self.run_blocking(move |inner| {
             let connection = inner.connection()?;
@@ -180,6 +212,8 @@ impl Store {
                 base: read(BASE_KEY)?,
                 objects: u64::try_from(objects).unwrap_or_default(),
                 applied_at_unix_ms: read(APPLIED_AT_KEY)?.and_then(|v| v.parse().ok()),
+                last_attempt_unix_ms: read(LAST_ATTEMPT_KEY)?.and_then(|v| v.parse().ok()),
+                last_error: read(LAST_ERROR_KEY)?.filter(|value| !value.is_empty()),
             })
         })
         .await
@@ -834,6 +868,23 @@ mod tests {
             applied >= before,
             "apply stamp must be a real instant, not the owner's local clock: {applied} < {before}"
         );
+    }
+
+    #[tokio::test]
+    async fn health_records_attempts_and_clears_on_success() {
+        let (_temp, store) = store().await;
+        let before = now_unix_ms();
+        store
+            .set_ostore_health(Some("ostore returned 401"))
+            .await
+            .unwrap();
+        let cursor = store.ostore_cursor().await.unwrap();
+        assert!(cursor.last_attempt_unix_ms.expect("attempt stamp") >= before);
+        assert_eq!(cursor.last_error.as_deref(), Some("ostore returned 401"));
+
+        store.set_ostore_health(None).await.unwrap();
+        let cursor = store.ostore_cursor().await.unwrap();
+        assert_eq!(cursor.last_error, None, "a success clears the error");
     }
 
     #[tokio::test]
