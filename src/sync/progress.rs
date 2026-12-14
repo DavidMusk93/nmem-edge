@@ -852,6 +852,15 @@ impl SyncRuntimeStatus {
         });
     }
 
+    pub(crate) fn clear_failure(&self, error_class: &str, now_unix_ms: i64) {
+        self.update(now_unix_ms, |state| {
+            if state.last_error_class.as_deref() == Some(error_class) {
+                state.last_error_class = None;
+                state.phase = SyncPhase::Idle;
+            }
+        });
+    }
+
     pub(crate) fn finish_epoch(
         &self,
         outcome: SyncOutcome,
