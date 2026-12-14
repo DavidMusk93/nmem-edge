@@ -1,4 +1,6 @@
 //! Owner-first MCP routing. The replica is a read backup, never a write queue.
+mod health;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
@@ -9,6 +11,7 @@ use tokio::time::{timeout, Instant};
 
 use crate::config::EdgeConfig;
 use crate::mcp::{ExecutionTrace, ToolCallError, ToolContext, ToolExecution, ToolHandler};
+use crate::observability::TransportStatus;
 use crate::store::Store;
 use crate::sync::http::{mcp_tool_payload as tool_payload, HttpRemoteReplica};
 use crate::sync::transport::TransportKind;
@@ -40,6 +43,7 @@ pub struct OwnerGateway {
     attempt_budget: Duration,
     request_budget: Duration,
     sessions: BTreeMap<TransportKind, Mutex<Option<OwnerSession>>>,
+    health: health::OwnerHealth,
 }
 
 impl OwnerGateway {
@@ -80,6 +84,7 @@ impl OwnerGateway {
             // deadline for the backup; a responsive owner can have a slow handshake.
             attempt_budget: (config.request_timeout / 3).min(Duration::from_secs(10)),
             request_budget: config.request_timeout,
+            health: health::OwnerHealth::default(),
             sessions: [TransportKind::Tailscale, TransportKind::Cloudflare]
                 .into_iter()
                 .map(|kind| (kind, Mutex::new(None)))
@@ -151,16 +156,21 @@ impl OwnerGateway {
     async fn prepare(&self, kind: TransportKind) -> Result<Option<PreparedOwner>, ToolCallError> {
         let started = Instant::now();
         match timeout(self.attempt_budget, self.session(kind)).await {
-            Ok(Ok(session)) => Ok(Some(PreparedOwner {
-                kind,
-                session,
-                started,
-            })),
+            Ok(Ok(session)) => {
+                self.health.record(kind, TransportStatus::Healthy);
+                Ok(Some(PreparedOwner {
+                    kind,
+                    session,
+                    started,
+                }))
+            }
             Ok(Err(error)) if !error.is_unavailable() => {
+                self.health.record(kind, TransportStatus::Degraded);
                 self.invalidate(kind).await;
                 Err(tool_error(error))
             }
             _ => {
+                self.health.record(kind, TransportStatus::Down);
                 self.invalidate(kind).await;
                 Ok(None)
             }
@@ -303,6 +313,9 @@ impl OwnerGateway {
             .await;
             match result {
                 Ok(Ok(mut result)) => {
+                    // A domain error still proves a responsive owner. Local
+                    // repair work cannot change the transport observation.
+                    self.health.record(kind, TransportStatus::Healthy);
                     if !read_only && result["isError"] != true {
                         let targets =
                             mutation_targets(name, &owner_args, tool_payload(&result).as_ref());
@@ -331,16 +344,21 @@ impl OwnerGateway {
                     return Ok(result);
                 }
                 Ok(Err(error)) if !error.is_unavailable() => {
+                    self.health.record(kind, TransportStatus::Degraded);
                     self.invalidate(kind).await;
                     return Err(tool_error(error));
                 }
                 _ if !read_only => {
+                    self.health.record(kind, TransportStatus::Down);
                     self.invalidate(kind).await;
                     return Err(ToolCallError::new(
                         "owner write outcome is unknown after dispatch; inspect the owner before retrying",
                     ));
                 }
-                _ => self.invalidate(kind).await,
+                _ => {
+                    self.health.record(kind, TransportStatus::Down);
+                    self.invalidate(kind).await;
+                }
             }
         }
         if !read_only {
@@ -448,6 +466,10 @@ impl ToolHandler for OwnerGateway {
     }
     fn execution_source(&self) -> ToolExecution {
         ToolExecution::Owner
+    }
+
+    fn transport_health(&self) -> Option<[TransportStatus; 2]> {
+        Some(self.health.snapshot(Instant::now()))
     }
 }
 

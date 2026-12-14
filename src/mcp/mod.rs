@@ -128,6 +128,12 @@ pub trait ToolHandler: Send + Sync {
         ToolExecution::Local
     }
 
+    /// Foreground transport observations, ordered as Tailscale then Cloudflare.
+    /// Handlers without remote routing leave synchronization as the authority.
+    fn transport_health(&self) -> Option<[TransportStatus; 2]> {
+        None
+    }
+
     async fn call_traced(
         &self,
         context: ToolContext,
@@ -516,8 +522,9 @@ async fn readyz(
                 "configured": snapshot.metrics.provider_configured
             },
             "synchronization": {
+                "enabled": !state.config.owner_gateway() && state.sync_status.snapshot().enabled,
                 "remote_writes_enabled": snapshot.metrics.remote_writes_enabled,
-                "lag_generations": sync_lag_generations,
+                "lag_generations": snapshot.metrics.remote_convergence_applicable.then_some(sync_lag_generations),
                 "unresolved_conflicts": unresolved_conflicts
             },
             "transports": {
@@ -637,6 +644,17 @@ pub(super) async fn service_snapshot(state: &AppState) -> ServiceSnapshot {
         sessions_available && handler_available && (state.store.is_none() || store_available);
     let ready = local_available && (state.config.owner_gateway() || replica_initialized);
     let sync = state.sync_status.snapshot();
+    let [tailscale, cloudflare] = if state.config.owner_gateway() {
+        state
+            .handler
+            .transport_health()
+            .unwrap_or([TransportStatus::Unknown; 2])
+    } else {
+        [
+            transport_status(sync.tailscale),
+            transport_status(sync.cloudflare),
+        ]
+    };
     ServiceSnapshot {
         metrics: ServiceMetrics {
             local_available,
@@ -650,8 +668,9 @@ pub(super) async fn service_snapshot(state: &AppState) -> ServiceSnapshot {
                 .unwrap_or_default(),
             provider_configured: state.config.provider_endpoint.is_some(),
             remote_writes_enabled: state.config.remote_writes_enabled,
-            tailscale: transport_status(sync.tailscale),
-            cloudflare: transport_status(sync.cloudflare),
+            remote_convergence_applicable: !state.config.owner_gateway(),
+            tailscale,
+            cloudflare,
         },
         store,
         handler_available,

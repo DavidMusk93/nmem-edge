@@ -652,6 +652,7 @@ mod tests {
                 mcp_sessions_uninitialized: 0,
                 provider_configured: false,
                 remote_writes_enabled: true,
+                remote_convergence_applicable: true,
                 tailscale: TransportStatus::Degraded,
                 cloudflare: TransportStatus::Degraded,
             },

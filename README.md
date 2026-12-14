@@ -433,12 +433,24 @@ coverage drift blocks pull and verification-dependent push. Blocked contracts
 are rechecked after five minutes or a new session; two transports with different
 required fingerprints are treated as split brain.
 
-Both transports report `disabled` while remote writes are disabled. Once the
-worker is authorized they independently report `healthy`, `degraded`, or
-`down`; one failed path is bypassed without reusing its MCP session on the
-alternate path. Transport unavailability or compatibility degradation alone
-does not make an initialized local replica unusable. Store failure or a missing
-bootstrap snapshot returns HTTP 503 with a bounded reason.
+In owner-first gateway mode, `/readyz`, transport metrics, and the capability
+passport use completed foreground session checks and tool requests. Each path
+reports `healthy` after a response, `down` after unavailability or timeout, and
+`degraded` after an authentication or protocol failure. Domain tool errors still
+prove connectivity. An unobserved path or an observation older than five minutes
+reports `unknown`. Status reads never dial the owner or mark an untested path
+healthy. Background backup refresh retains its separate status in `/debug/sync`.
+Gateway readiness reports synchronization `enabled=false` and
+`lag_generations=null`; legacy convergence generations do not measure gateway
+cache freshness. The `nmem_edge_remote_convergence_applicable` metric is zero
+and the store synchronization lag gauge has no sample in that mode.
+
+Outside gateway mode, both transports report `disabled` while remote writes are
+disabled. Once the worker is authorized they independently report `healthy`,
+`degraded`, or `down`. A failed path is bypassed without reusing its MCP session
+on the alternate path. Transport unavailability or compatibility degradation
+alone does not make an initialized local replica unusable. Store failure or a
+missing bootstrap snapshot returns HTTP 503 with a bounded reason.
 
 ## Metrics-First Optimization
 

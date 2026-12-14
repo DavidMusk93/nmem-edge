@@ -456,6 +456,9 @@ mod incremental_cases;
 #[path = "gateway/owner_alignment.rs"]
 mod owner_alignment;
 
+#[path = "gateway/health.rs"]
+mod health;
+
 #[tokio::test]
 async fn optional_owner_update_guard_does_not_block_unrelated_memory_capture() {
     let rig = Rig::new().await;

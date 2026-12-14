@@ -352,19 +352,27 @@ impl StorePhase {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum TransportStatus {
+pub enum TransportStatus {
     Disabled,
+    Unknown,
     Healthy,
     Degraded,
     Down,
 }
 
 impl TransportStatus {
-    const ALL: [Self; 4] = [Self::Disabled, Self::Healthy, Self::Degraded, Self::Down];
+    const ALL: [Self; 5] = [
+        Self::Disabled,
+        Self::Unknown,
+        Self::Healthy,
+        Self::Degraded,
+        Self::Down,
+    ];
 
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Disabled => "disabled",
+            Self::Unknown => "unknown",
             Self::Healthy => "healthy",
             Self::Degraded => "degraded",
             Self::Down => "down",
@@ -604,6 +612,7 @@ pub(crate) struct ServiceMetrics {
     pub mcp_sessions_uninitialized: u64,
     pub provider_configured: bool,
     pub remote_writes_enabled: bool,
+    pub remote_convergence_applicable: bool,
     pub tailscale: TransportStatus,
     pub cloudflare: TransportStatus,
 }
@@ -945,6 +954,15 @@ impl Metrics {
             output,
             "nmem_edge_remote_writes_enabled {}",
             u8::from(service.remote_writes_enabled)
+        );
+        output.push_str(
+            "# HELP nmem_edge_remote_convergence_applicable Whether store convergence generations describe this execution mode.\n\
+             # TYPE nmem_edge_remote_convergence_applicable gauge\n",
+        );
+        let _ = writeln!(
+            output,
+            "nmem_edge_remote_convergence_applicable {}",
+            u8::from(service.remote_convergence_applicable)
         );
         for (transport, current) in [
             ("tailscale", service.tailscale),
@@ -1437,13 +1455,15 @@ impl Metrics {
                 "nmem_edge_store_index_stale_entries {}",
                 store.index_stale_entries
             );
-            let _ = writeln!(
-                output,
-                "nmem_edge_store_sync_lag_generations {}",
-                store
-                    .store_generation
-                    .saturating_sub(store.remote_converged_generation)
-            );
+            if service.remote_convergence_applicable {
+                let _ = writeln!(
+                    output,
+                    "nmem_edge_store_sync_lag_generations {}",
+                    store
+                        .store_generation
+                        .saturating_sub(store.remote_converged_generation)
+                );
+            }
             let _ = writeln!(
                 output,
                 "nmem_edge_store_replica_initialized {}",
