@@ -59,6 +59,36 @@ fn previous_owner_write_schema_is_still_detected_as_contract_drift() {
 }
 
 #[test]
+fn optional_owner_guard_is_compatible_but_required_guard_blocks_push() {
+    let expected = fixture();
+    let mut actual = expected.clone();
+    let update = actual["tools"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|tool| tool["name"] == "memory_update")
+        .unwrap();
+    update["inputSchema"]["properties"]["expected_revision"] = json!({
+        "anyOf":[{"type":"string","pattern":"^memory-state-v1:[0-9a-f]{64}$"},
+            {"type":"null"}], "default":null
+    });
+    let report = classify_pinned_tools_contract(&actual, "0.10.137").unwrap();
+    assert_eq!(report.push, DirectionCompatibility::Compatible);
+    assert!(report.changed_required_tools.is_empty());
+
+    let update = actual["tools"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|tool| tool["name"] == "memory_update")
+        .unwrap();
+    update["inputSchema"]["required"] = json!(["memory_id", "expected_revision"]);
+    let report = classify_pinned_tools_contract(&actual, "0.10.137").unwrap();
+    assert_eq!(report.push, DirectionCompatibility::Blocked);
+    assert_eq!(report.changed_required_tools, ["memory_update"]);
+}
+
+#[test]
 fn pinned_manifest_has_exact_partition_and_digest() {
     let fixture = fixture();
     let normalized = normalize_tools_manifest(&fixture).expect("normalize fixture");

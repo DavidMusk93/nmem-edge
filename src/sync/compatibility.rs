@@ -122,7 +122,7 @@ pub fn classify_tools_contract(
             Some(actual_tool) => {
                 let expected_contract = required_contract(name, expected_tool);
                 let actual_contract = required_contract(name, actual_tool);
-                if expected_contract != actual_contract {
+                if !accepts_pinned_contract(&expected_contract, &actual_contract) {
                     changed_required_tools.push(name.to_string());
                 }
                 required_projection.push(actual_contract);
@@ -207,6 +207,26 @@ fn tool_map(value: &Value) -> Result<BTreeMap<String, Value>, ContractError> {
             )
         })
         .collect())
+}
+
+fn accepts_pinned_contract(expected: &Value, actual: &Value) -> bool {
+    let Some(expected_properties) = expected
+        .pointer("/inputSchema/properties")
+        .and_then(Value::as_object)
+    else {
+        return expected == actual;
+    };
+    let mut projected = actual.clone();
+    if let Some(properties) = projected
+        .pointer_mut("/inputSchema/properties")
+        .and_then(Value::as_object_mut)
+    {
+        // Only new top-level arguments may be ignored. The complete required
+        // list, existing constraints and safety annotations still compare
+        // exactly, so a new required argument continues to block writes.
+        properties.retain(|name, _| expected_properties.contains_key(name));
+    }
+    expected == &projected
 }
 
 fn required_contract(name: &str, tool: &Value) -> Value {

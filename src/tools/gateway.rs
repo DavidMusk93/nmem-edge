@@ -243,8 +243,18 @@ impl OwnerGateway {
             };
             if (read_only && session.remote.compatibility.pull == DirectionCompatibility::Blocked)
                 || (!read_only
-                    && session.remote.compatibility.push == DirectionCompatibility::Blocked)
+                    && session.remote.compatibility.push == DirectionCompatibility::Blocked
+                    && session
+                        .remote
+                        .compatibility
+                        .missing_required_tools
+                        .iter()
+                        .chain(&session.remote.compatibility.changed_required_tools)
+                        .any(|tool| tool == name))
             {
+                // Direct owner calls have no replay plan. A missing or changed
+                // unrelated tool cannot invalidate this tool's proven contract.
+                // Reconciliation retains the stricter global push gate.
                 return Err(ToolCallError::new("owner tool contract is incompatible"));
             }
             let owner_args = self.bind_arguments(&session, &context, name, arguments.clone())?;

@@ -38,6 +38,10 @@ Queries fall back to a complete, owner-bound replica on transport or server
 failure. Authentication, authorization, schema and domain errors remain errors.
 Writes require the owner; a dispatched write with an unknown outcome is never
 replayed on another transport or accepted into a local queue.
+Direct calls check the requested tool's compatibility, so a removed unrelated
+tool does not block it. New optional top-level arguments preserve the pinned
+contract; existing constraints, required arguments and safety annotations must
+still match. The synchronization replayer retains its global contract gate.
 
 The gateway prioritizes user writes through durable targeted read-repair.
 It discovers new records through `/fs/find` record-time windows and opaque

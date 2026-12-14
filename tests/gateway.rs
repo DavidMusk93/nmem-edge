@@ -37,6 +37,8 @@ struct Owner {
     domain_error: AtomicUsize,
     preparation_delay_ms: AtomicUsize,
     incremental_fixture: AtomicUsize,
+    optional_guards: AtomicUsize,
+    missing_library: AtomicUsize,
     memories: Mutex<BTreeMap<String, Value>>,
     creation_pages: Mutex<BTreeMap<String, Value>>,
     creation_requests: Mutex<Vec<BTreeMap<String, String>>>,
@@ -76,7 +78,29 @@ async fn mcp(
         )
             .into_response(),
         "notifications/initialized" => return StatusCode::ACCEPTED.into_response(),
-        "tools/list" => serde_json::from_slice(nmem_edge::contract::PINNED_TOOLS_FIXTURE).unwrap(),
+        "tools/list" => {
+            let mut tools: Value =
+                serde_json::from_slice(nmem_edge::contract::PINNED_TOOLS_FIXTURE).unwrap();
+            if owner.optional_guards.load(Ordering::Relaxed) != 0 {
+                let update = tools["tools"]
+                    .as_array_mut()
+                    .unwrap()
+                    .iter_mut()
+                    .find(|tool| tool["name"] == "memory_update")
+                    .unwrap();
+                update["inputSchema"]["properties"]["expected_revision"] = json!({
+                    "anyOf":[{"type":"string","pattern":"^memory-state-v1:[0-9a-f]{64}$"},
+                        {"type":"null"}], "default":null
+                });
+            }
+            if owner.missing_library.load(Ordering::Relaxed) != 0 {
+                tools["tools"]
+                    .as_array_mut()
+                    .unwrap()
+                    .retain(|tool| tool["name"] != "library_add");
+            }
+            tools
+        }
         "tools/call" => {
             let name = rpc["params"]["name"].as_str().unwrap();
             if name == "read_context_bundle" {
@@ -406,6 +430,43 @@ async fn healthy_owner_reads_and_writes_never_export_or_enqueue_mutations() {
 
 #[path = "gateway/incremental.rs"]
 mod incremental_cases;
+
+#[tokio::test]
+async fn optional_owner_update_guard_does_not_block_unrelated_memory_capture() {
+    let rig = Rig::new().await;
+    rig.owner.optional_guards.store(1, Ordering::Relaxed);
+    let result = rig
+        .gateway()
+        .call(context(), "memory_add", json!({"content":"authored"}))
+        .await
+        .unwrap();
+    assert_eq!(result["_meta"]["nmem-edge"]["execution_source"], "owner");
+    assert_eq!(rig.owner.writes.load(Ordering::Relaxed), 1);
+    assert_eq!(rig.store.counts().await.unwrap().outbox_pending, 0);
+}
+
+#[tokio::test]
+async fn removed_owner_library_tool_does_not_block_memory_capture() {
+    let rig = Rig::new().await;
+    rig.owner.missing_library.store(1, Ordering::Relaxed);
+    let gateway = rig.gateway();
+    gateway
+        .call(context(), "memory_add", json!({"content":"authored"}))
+        .await
+        .unwrap();
+    assert_eq!(rig.owner.writes.load(Ordering::Relaxed), 1);
+    let error = gateway
+        .call(
+            context(),
+            "library_add",
+            json!({"filename":"test.md","content":"test"}),
+        )
+        .await
+        .unwrap_err();
+    assert!(error.message.contains("contract is incompatible"));
+    assert_eq!(rig.owner.calls.lock().unwrap().len(), 1);
+    assert_eq!(rig.store.counts().await.unwrap().outbox_pending, 0);
+}
 
 #[tokio::test]
 async fn responsive_owner_with_slow_handshake_is_not_mistaken_for_outage() {
