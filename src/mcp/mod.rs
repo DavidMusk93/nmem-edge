@@ -23,7 +23,10 @@ use uuid::Uuid;
 
 use crate::auth::{AuthError, Authenticator, CredentialStore, Principal};
 use crate::config::{ConfigError, EdgeConfig, DEFAULT_PROTOCOL_VERSION};
-use crate::contract::{PINNED_SERVER_VERSION, PINNED_TOOLS_FIXTURE as TOOLS_FIXTURE};
+use crate::contract::{
+    OWNER_SERVER_VERSION, OWNER_TOOLS_FIXTURE, PINNED_SERVER_VERSION,
+    PINNED_TOOLS_FIXTURE as TOOLS_FIXTURE,
+};
 use crate::observability::{
     McpSessionErrorKind, Metrics, ServiceMetrics, StatusProbe, StatusProbeOutcome, StoreMetrics,
     ToolOutcome, TransportStatus,
@@ -215,7 +218,11 @@ impl McpService {
         store: Option<Store>,
     ) -> Result<Self, ServiceError> {
         config.validate()?;
-        let tools: Value = serde_json::from_slice(TOOLS_FIXTURE)?;
+        let tools: Value = serde_json::from_slice(if config.owner_gateway() {
+            OWNER_TOOLS_FIXTURE
+        } else {
+            TOOLS_FIXTURE
+        })?;
         let tool_names: BTreeSet<String> = tools["tools"]
             .as_array()
             .into_iter()
@@ -960,7 +967,11 @@ async fn initialize(
         json!({
             "protocolVersion": protocol_version,
             "capabilities": {"tools": {"listChanged": false}},
-            "serverInfo": {"name": "nmem-edge", "version": PINNED_SERVER_VERSION}
+            "serverInfo": {"name": "nmem-edge", "version": if state.config.owner_gateway() {
+                OWNER_SERVER_VERSION
+            } else {
+                PINNED_SERVER_VERSION
+            }}
         }),
         passport,
     );

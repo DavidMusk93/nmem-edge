@@ -10,17 +10,18 @@ use tokio::time::{timeout, Instant};
 use crate::config::EdgeConfig;
 use crate::mcp::{ExecutionTrace, ToolCallError, ToolContext, ToolExecution, ToolHandler};
 use crate::store::Store;
-use crate::sync::compatibility::DirectionCompatibility;
 use crate::sync::http::{mcp_tool_payload as tool_payload, HttpRemoteReplica};
 use crate::sync::transport::TransportKind;
-use crate::sync::{RemoteError, RemoteReplica, RemoteSession};
+use crate::sync::{RemoteError, RemoteSession};
 
+use super::owner_contract::OwnerContract;
 use super::ToolRegistry;
 
 #[derive(Clone)]
 struct OwnerSession {
     remote: RemoteSession,
     default_space: String,
+    blocked_tools: BTreeSet<String>,
 }
 
 struct PreparedOwner {
@@ -32,6 +33,7 @@ struct PreparedOwner {
 pub struct OwnerGateway {
     store: Store,
     local: ToolRegistry,
+    contract: OwnerContract,
     remote: HttpRemoteReplica,
     identity: String,
     writes_enabled: bool,
@@ -69,6 +71,7 @@ impl OwnerGateway {
         Ok(Self {
             store,
             local,
+            contract: OwnerContract::new()?,
             remote,
             identity: identity.to_owned(),
             writes_enabled: config.remote_writes_enabled,
@@ -89,7 +92,16 @@ impl OwnerGateway {
         if let Some(session) = cached.as_ref() {
             return Ok(session.clone());
         }
-        let remote = self.remote.initialize(kind).await?;
+        let (remote, tools) = self.remote.initialize_with_tools(kind).await?;
+        let blocked_tools = self
+            .contract
+            .blocked_tools(&tools)
+            .map_err(|error| RemoteError::compatibility(error.message))?;
+        if blocked_tools.contains("read_context_bundle") {
+            return Err(RemoteError::compatibility(
+                "owner scope probe contract is incompatible",
+            ));
+        }
         let context = self
             .remote
             .gateway_call(
@@ -122,6 +134,7 @@ impl OwnerGateway {
         let session = OwnerSession {
             remote,
             default_space: primary.to_owned(),
+            blocked_tools,
         };
         *cached = Some(session.clone());
         Ok(session)
@@ -194,7 +207,7 @@ impl OwnerGateway {
         name: &str,
         mut arguments: Value,
     ) -> Result<Value, ToolCallError> {
-        if self.local.accepts_space(name) {
+        if self.contract.accepts_space(name) {
             arguments["space_id"] = json!(context.space_id);
         } else if session.default_space != context.space_id {
             return Err(ToolCallError::new(
@@ -211,7 +224,9 @@ impl OwnerGateway {
         arguments: Value,
         trace: ExecutionTrace,
     ) -> Result<Value, ToolCallError> {
-        let read_only = self.local.validate_call(&context, name, &arguments)?;
+        let read_only = self
+            .contract
+            .validate_call(&self.local, &context, name, &arguments)?;
         if name == "mem_fs" {
             validate_command_context(&context, arguments["command"].as_str().unwrap_or_default())?;
         }
@@ -241,20 +256,7 @@ impl OwnerGateway {
             else {
                 break;
             };
-            if (read_only && session.remote.compatibility.pull == DirectionCompatibility::Blocked)
-                || (!read_only
-                    && session.remote.compatibility.push == DirectionCompatibility::Blocked
-                    && session
-                        .remote
-                        .compatibility
-                        .missing_required_tools
-                        .iter()
-                        .chain(&session.remote.compatibility.changed_required_tools)
-                        .any(|tool| tool == name))
-            {
-                // Direct owner calls have no replay plan. A missing or changed
-                // unrelated tool cannot invalidate this tool's proven contract.
-                // Reconciliation retains the stricter global push gate.
+            if session.blocked_tools.contains(name) {
                 return Err(ToolCallError::new("owner tool contract is incompatible"));
             }
             let owner_args = self.bind_arguments(&session, &context, name, arguments.clone())?;
@@ -344,6 +346,11 @@ impl OwnerGateway {
         if !read_only {
             return Err(ToolCallError::new(
                 "owner is unavailable; write was not dispatched",
+            ));
+        }
+        if !self.local.read_handler_names().contains(name) && name != "mem_fs" {
+            return Err(ToolCallError::new(
+                "owner is unavailable; this tool has no local backup",
             ));
         }
         let checkpoint = self

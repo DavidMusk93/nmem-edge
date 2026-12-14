@@ -366,6 +366,17 @@ impl HttpRemoteReplica {
         session_id: &str,
         server_version: &str,
     ) -> Result<CompatibilityReport, RemoteError> {
+        let tools = self.tools_manifest(endpoint, session_id).await?;
+        classify_pinned_tools_contract(&tools, server_version).map_err(|error| {
+            RemoteError::compatibility(format!("remote tools/list contract is invalid: {error}"))
+        })
+    }
+
+    async fn tools_manifest(
+        &self,
+        endpoint: &RemoteEndpoint,
+        session_id: &str,
+    ) -> Result<Value, RemoteError> {
         let (_, tools_response) = self
             .mcp_request(
                 endpoint,
@@ -384,9 +395,7 @@ impl HttpRemoteReplica {
                 "remote tools/list returned JSON-RPC error",
             ));
         }
-        classify_pinned_tools_contract(&tools_response, server_version).map_err(|error| {
-            RemoteError::compatibility(format!("remote tools/list contract is invalid: {error}"))
-        })
+        Ok(tools_response)
     }
 
     fn require_push_compatible(session: &RemoteSession) -> Result<(), RemoteError> {
@@ -526,9 +535,13 @@ impl RemoteEndpoint {
     }
 }
 
-#[async_trait]
-impl RemoteReplica for HttpRemoteReplica {
-    async fn initialize(&self, transport: TransportKind) -> Result<RemoteSession, RemoteError> {
+impl HttpRemoteReplica {
+    /// Reuse the handshake manifest for gateway validation without an extra
+    /// round trip or changing the reconciliation session's public contract.
+    pub(crate) async fn initialize_with_tools(
+        &self,
+        transport: TransportKind,
+    ) -> Result<(RemoteSession, Value), RemoteError> {
         let endpoint = self.endpoint(transport)?.clone();
         let (headers, response) = self
             .mcp_request(
@@ -576,18 +589,34 @@ impl RemoteReplica for HttpRemoteReplica {
             false,
         )
         .await?;
-        let compatibility = self
-            .tools_compatibility(&endpoint, &session_id, server_version)
-            .await?;
+        let tools = self.tools_manifest(&endpoint, &session_id).await?;
+        let compatibility =
+            classify_pinned_tools_contract(&tools, server_version).map_err(|error| {
+                RemoteError::compatibility(format!(
+                    "remote tools/list contract is invalid: {error}"
+                ))
+            })?;
         self.sessions
             .write()
             .map_err(|_| RemoteError::protocol("remote session registry is unavailable"))?
             .insert(transport, session_id.clone());
-        Ok(RemoteSession {
-            session_id,
-            remote_identity: self.remote_identity.clone(),
-            compatibility,
-        })
+        Ok((
+            RemoteSession {
+                session_id,
+                remote_identity: self.remote_identity.clone(),
+                compatibility,
+            },
+            tools,
+        ))
+    }
+}
+
+#[async_trait]
+impl RemoteReplica for HttpRemoteReplica {
+    async fn initialize(&self, transport: TransportKind) -> Result<RemoteSession, RemoteError> {
+        self.initialize_with_tools(transport)
+            .await
+            .map(|(session, _)| session)
     }
 
     async fn refresh_compatibility(

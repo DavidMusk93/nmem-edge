@@ -188,6 +188,28 @@ pub fn compare_transport_contracts(
     }
 }
 
+/// Every direct gateway call needs its own proven input and safety contract.
+/// Reconciliation deliberately keeps its narrower, globally gated replay set.
+pub(crate) fn incompatible_tools(
+    expected: &Value,
+    actual: &Value,
+) -> Result<BTreeSet<String>, ContractError> {
+    let expected_tools = tool_map(expected)?;
+    let actual_tools = tool_map(actual)?;
+    Ok(expected_tools
+        .into_iter()
+        .filter_map(|(name, expected)| {
+            let compatible = actual_tools.get(&name).is_some_and(|actual| {
+                accepts_pinned_contract(
+                    &required_contract(&name, &expected),
+                    &required_contract(&name, actual),
+                )
+            });
+            (!compatible).then_some(name)
+        })
+        .collect())
+}
+
 fn tool_map(value: &Value) -> Result<BTreeMap<String, Value>, ContractError> {
     normalize_tools_manifest(value)?;
     let tools = value

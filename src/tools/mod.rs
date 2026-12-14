@@ -6,6 +6,7 @@ mod library;
 mod memories;
 mod mutation;
 mod ontology;
+mod owner_contract;
 mod registry;
 pub use gateway::OwnerGateway;
 mod retrieval;

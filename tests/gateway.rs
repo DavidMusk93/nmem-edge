@@ -39,6 +39,9 @@ struct Owner {
     incremental_fixture: AtomicUsize,
     optional_guards: AtomicUsize,
     missing_library: AtomicUsize,
+    current_contract: AtomicUsize,
+    drift_artifact: AtomicUsize,
+    missing_artifact: AtomicUsize,
     memories: Mutex<BTreeMap<String, Value>>,
     creation_pages: Mutex<BTreeMap<String, Value>>,
     creation_requests: Mutex<Vec<BTreeMap<String, String>>>,
@@ -80,7 +83,26 @@ async fn mcp(
         "notifications/initialized" => return StatusCode::ACCEPTED.into_response(),
         "tools/list" => {
             let mut tools: Value =
-                serde_json::from_slice(nmem_edge::contract::PINNED_TOOLS_FIXTURE).unwrap();
+                serde_json::from_slice(if owner.current_contract.load(Ordering::Relaxed) != 0 {
+                    nmem_edge::contract::OWNER_TOOLS_FIXTURE
+                } else {
+                    nmem_edge::contract::PINNED_TOOLS_FIXTURE
+                })
+                .unwrap();
+            if owner.drift_artifact.load(Ordering::Relaxed) != 0 {
+                let tool = tools["tools"]
+                    .as_array_mut()
+                    .unwrap()
+                    .iter_mut()
+                    .find(|tool| tool["name"] == "artifact_add")
+                    .unwrap();
+                tool["annotations"]["readOnlyHint"] = json!(true);
+            }
+            if owner.missing_artifact.load(Ordering::Relaxed) != 0 {
+                tools["tools"].as_array_mut().unwrap().retain(|tool| {
+                    tool["name"] != "artifact_add" && tool["name"] != "artifact_read"
+                });
+            }
             if owner.optional_guards.load(Ordering::Relaxed) != 0 {
                 let update = tools["tools"]
                     .as_array_mut()
@@ -431,6 +453,9 @@ async fn healthy_owner_reads_and_writes_never_export_or_enqueue_mutations() {
 #[path = "gateway/incremental.rs"]
 mod incremental_cases;
 
+#[path = "gateway/owner_alignment.rs"]
+mod owner_alignment;
+
 #[tokio::test]
 async fn optional_owner_update_guard_does_not_block_unrelated_memory_capture() {
     let rig = Rig::new().await;
@@ -463,7 +488,7 @@ async fn removed_owner_library_tool_does_not_block_memory_capture() {
         )
         .await
         .unwrap_err();
-    assert!(error.message.contains("contract is incompatible"));
+    assert!(error.message.contains("unknown tool library_add"));
     assert_eq!(rig.owner.calls.lock().unwrap().len(), 1);
     assert_eq!(rig.store.counts().await.unwrap().outbox_pending, 0);
 }

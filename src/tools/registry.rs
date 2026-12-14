@@ -212,12 +212,6 @@ impl ToolRegistry {
             || action.is_some_and(|action| self.mem_fs_read_actions.contains(action)))
     }
 
-    pub(crate) fn accepts_space(&self, name: &str) -> bool {
-        self.definitions
-            .get(name)
-            .is_some_and(|definition| definition.schema["properties"].get("space_id").is_some())
-    }
-
     async fn dispatch(
         &self,
         domain: ReadDomain,
@@ -414,7 +408,10 @@ fn read_domain(name: &str) -> Option<ReadDomain> {
     }
 }
 
-fn validate_context(context: &ToolContext, arguments: &Value) -> Result<(), ToolCallError> {
+pub(super) fn validate_context(
+    context: &ToolContext,
+    arguments: &Value,
+) -> Result<(), ToolCallError> {
     for (field, expected) in [
         ("space_id", context.space_id.as_str()),
         ("agent_id", context.agent_id.as_str()),
@@ -433,7 +430,11 @@ fn validate_context(context: &ToolContext, arguments: &Value) -> Result<(), Tool
     Ok(())
 }
 
-fn validate_schema(schema: &Value, value: &Value, path: &str) -> Result<(), ToolCallError> {
+pub(super) fn validate_schema(
+    schema: &Value,
+    value: &Value,
+    path: &str,
+) -> Result<(), ToolCallError> {
     if let Some(options) = schema.get("anyOf").and_then(Value::as_array) {
         if !options
             .iter()
@@ -500,7 +501,17 @@ fn validate_schema(schema: &Value, value: &Value, path: &str) -> Result<(), Tool
             for (field, child) in object {
                 if let Some(child_schema) = properties.get(field) {
                     validate_schema(child_schema, child, &format!("{path}.{field}"))?;
+                } else if let Some(child_schema) =
+                    schema.get("additionalProperties").filter(|v| v.is_object())
+                {
+                    validate_schema(child_schema, child, &format!("{path}.{field}"))?;
                 }
+            }
+        } else if let Some(child_schema) =
+            schema.get("additionalProperties").filter(|v| v.is_object())
+        {
+            for (field, child) in object {
+                validate_schema(child_schema, child, &format!("{path}.{field}"))?;
             }
         }
     }
@@ -529,6 +540,14 @@ fn validate_schema(schema: &Value, value: &Value, path: &str) -> Result<(), Tool
         if let Some(pattern) = schema.get("pattern").and_then(Value::as_str) {
             let matches = match pattern {
                 "^(full|suggestions)$" => matches!(text, "full" | "suggestions"),
+                "^memory-state-v1:[0-9a-f]{64}$" => {
+                    text.strip_prefix("memory-state-v1:").is_some_and(|digest| {
+                        digest.len() == 64
+                            && digest
+                                .bytes()
+                                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+                    })
+                }
                 _ => true,
             };
             if !matches {

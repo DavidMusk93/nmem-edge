@@ -14,6 +14,10 @@ pub const PINNED_NON_READ_ONLY_TOOLS: usize = 24;
 pub const PINNED_SERVER_VERSION: &str = "0.10.116";
 pub const PINNED_TOOLS_FIXTURE: &[u8] =
     include_bytes!("../tests/fixtures/tools-list-0.10.116.json");
+// Gateway discovery follows the owner API independently of the local replica
+// and replay contract, whose supported domains remain pinned above.
+pub const OWNER_SERVER_VERSION: &str = "0.10.137";
+pub const OWNER_TOOLS_FIXTURE: &[u8] = include_bytes!("../tests/fixtures/tools-list-0.10.137.json");
 pub const PINNED_MANIFEST_SHA256: &str =
     "bc867de3ab112af1899b41a04a5e8e59e061adb8e7cb788c41997c32a941d922";
 

@@ -220,6 +220,74 @@ async fn initialized(
 }
 
 #[tokio::test]
+async fn gateway_discovery_exposes_current_owner_version_and_tools() {
+    let temp = tempdir().unwrap();
+    let config = EdgeConfig {
+        remote_identity: Some("owner".to_owned()),
+        remote_tailscale_url: Some("http://100.64.0.10:14242/mcp".to_owned()),
+        remote_cloudflare_url: Some("https://owner.example/mcp".to_owned()),
+        remote_credential_file: Some(temp.path().join("secret")),
+        ..EdgeConfig::default()
+    };
+    let app = service(
+        config,
+        CredentialStore::default(),
+        Arc::new(RecordingHandler::default()),
+    )
+    .router();
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/mcp",
+            initialize(1, "current-client"),
+            LOOPBACK,
+            None,
+            None,
+            "application/json",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let session = response.headers()["mcp-session-id"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let payload = json_body(response).await;
+    assert_eq!(
+        payload["result"]["serverInfo"]["version"],
+        nmem_edge::contract::OWNER_SERVER_VERSION
+    );
+    initialized(&app, "/mcp", LOOPBACK, &session, None).await;
+    let response = app
+        .oneshot(request(
+            "POST",
+            "/mcp",
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}),
+            LOOPBACK,
+            Some(&session),
+            None,
+            "application/json",
+        ))
+        .await
+        .unwrap();
+    let payload = json_body(response).await;
+    let expected: Value = serde_json::from_slice(nmem_edge::contract::OWNER_TOOLS_FIXTURE).unwrap();
+    assert_eq!(payload["result"]["tools"], expected["tools"]);
+    let tools = payload["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 74);
+    assert_eq!(
+        tools
+            .iter()
+            .filter(|t| t["annotations"]["readOnlyHint"] == true)
+            .count(),
+        44
+    );
+    assert!(tools.iter().any(|t| t["name"] == "artifact_update"));
+    assert!(!tools.iter().any(|t| t["name"] == "library_add"));
+}
+
+#[tokio::test]
 async fn full_json_lifecycle_lists_fixture_calls_injected_handler_and_deletes() {
     let handler = Arc::new(RecordingHandler::default());
     let app = service(

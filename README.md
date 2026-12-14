@@ -2,17 +2,18 @@
 
 [![ci](https://github.com/DavidMusk93/nmem-edge/actions/workflows/ci.yml/badge.svg)](https://github.com/DavidMusk93/nmem-edge/actions/workflows/ci.yml)
 
-`nmem-edge` implements the supported 63-tool subset of the nmem `0.10.116`
-MCP contract. The configured gateway forwards reads and writes to the owner.
+The configured `nmem-edge` gateway advertises the complete 74-tool nmem
+`0.10.137` MCP contract and forwards reads and writes to the owner.
 Only an unavailable owner activates the complete SQLite query backup.
 Standalone and audited local-owner modes retain the local tool engine.
 
-The owner currently lists 75 tools. The remaining 12 are upstream-only:
-`entity_aliases`, `extract_knowledge_graph`, `fetch_url`,
-`memory_identity_extract`, `memory_identity_read`, `obsidian_get_note`,
-`obsidian_search`, `read_skill`, `run_community_detection`, `sync_thread`,
-`visibility_reason`, and `web_search`. They are not advertised by the local
-registry. Their presence is additive contract drift and does not block push.
+The local engine and synchronization replay contract remain the supported
+63-tool subset of `0.10.116`. New owner-only tools, including the `artifact_*`
+API and `read_skill_file`, require a reachable owner and have no local backup.
+Removed APIs such as `library_add`, `query_sources` and `read_source_content`
+are no longer advertised in gateway mode. The gateway preserves and validates
+`memory_update.expected_revision`, `memory_delete.expected_memory_id(s)` and
+`report_skill_outcome.request_id` before forwarding them.
 
 The local adaptation covers these current owner changes:
 
@@ -39,7 +40,9 @@ failure. Authentication, authorization, schema and domain errors remain errors.
 Writes require the owner; a dispatched write with an unknown outcome is never
 replayed on another transport or accepted into a local queue.
 Direct calls check the requested tool's compatibility, so a removed unrelated
-tool does not block it. New optional top-level arguments preserve the pinned
+tool does not block it. Each negotiated owner session checks all current tools,
+including owner-only reads and mutations, before dispatch. New optional
+top-level arguments preserve the pinned
 contract; existing constraints, required arguments and safety annotations must
 still match. The synchronization replayer retains its global contract gate.
 
@@ -228,16 +231,17 @@ refuses to run if either port is already occupied.
 
 ## Adapting To A New Owner Contract
 
-The owner's `tools/list` contract is pinned in
-`tests/fixtures/upstream-tools-list-<version>.json` and asserted by the
-contract and tool-semantics tests. When the owner publishes a new version,
+The gateway's current `tools/list` contract is pinned in
+`tests/fixtures/tools-list-0.10.137.json`; the legacy full owner and local
+fixtures remain under `tests/fixtures/` for replica and replay regression tests.
+When the owner publishes a new version,
 regenerate the pinned snapshot from the owner itself instead of editing it by
 hand:
 
 ```bash
 NMEM_EDGE_OWNER_MCP_URL=http://100.64.0.10:14242/mcp/ \
 NMEM_EDGE_OWNER_API_KEY_FILE=/run/secrets/nmem-owner-api-key \
-  scripts/check-owner-contract.py
+  scripts/check-owner-contract.py --fixture tests/fixtures/tools-list-0.10.137.json
 ```
 
 The probe performs `initialize` + `tools/list`, compares every tool
