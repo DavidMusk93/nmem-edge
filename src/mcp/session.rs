@@ -639,8 +639,11 @@ mod tests {
         let temp = tempdir().unwrap();
         fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let store = Store::open(temp.path()).unwrap();
+        // Persistence and runner scheduling must not expire sessions before
+        // the capacity assertion. Advance last_seen explicitly for expiry.
+        let idle_ttl = Duration::from_secs(60 * 60);
         let registry = SessionRegistry::new(
-            Duration::from_secs(1),
+            idle_ttl,
             2,
             Some(store.clone()),
             Metrics::new(std::iter::empty()),
@@ -668,7 +671,7 @@ mod tests {
         {
             let mut state = registry.inner.state.lock().unwrap();
             for session in state.sessions.values_mut() {
-                session.last_seen = Instant::now() - Duration::from_secs(2);
+                session.last_seen = Instant::now() - idle_ttl - Duration::from_secs(1);
             }
         }
         assert_eq!(
