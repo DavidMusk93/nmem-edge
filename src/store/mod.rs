@@ -66,6 +66,38 @@ const LOCK_NAME: &str = "store.lock";
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const BLOCKING_LIMIT: usize = 4;
 
+/// When a freshly opened store proves its own integrity.
+///
+/// The check is a full-database scan (`PRAGMA integrity_check`). On this
+/// deployment the store lives on a loop-mounted image where one 4K read costs
+/// 10–40ms, so a synchronous scan delays every start by up to an hour — and an
+/// hour of downtime is what a crash loop turns into (2026-12-21).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StartupVerification {
+    /// Block startup on the full scan (CLI paths, tests).
+    Sync,
+    /// Start serving, verify in the background (`Store::verify_integrity`).
+    Deferred,
+    /// Do not verify at startup at all; `verify-store` stays available.
+    Skip,
+}
+
+impl StartupVerification {
+    /// `NMEM_EDGE_STARTUP_VERIFY=sync|deferred|off`, default `deferred`.
+    pub fn from_env() -> Self {
+        match std::env::var("NMEM_EDGE_STARTUP_VERIFY")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "sync" => Self::Sync,
+            "off" | "skip" | "none" => Self::Skip,
+            _ => Self::Deferred,
+        }
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum StoreError {
     #[error("store path is insecure: {0}")]
@@ -263,7 +295,15 @@ pub(crate) struct WeakStore {
 
 impl Store {
     pub fn open(root: impl AsRef<Path>) -> Result<Self, StoreError> {
-        Self::open_internal(root, false, None)
+        Self::open_internal(root, false, None, StartupVerification::Sync)
+    }
+
+    /// Open a local store with an explicit integrity-verification policy.
+    pub fn open_with_verification(
+        root: impl AsRef<Path>,
+        verification: StartupVerification,
+    ) -> Result<Self, StoreError> {
+        Self::open_internal(root, false, None, verification)
     }
 
     pub fn open_production(
@@ -276,6 +316,23 @@ impl Store {
             root,
             true,
             Some((target, remote_writes_enabled, remote_identity)),
+            StartupVerification::Sync,
+        )
+    }
+
+    /// Open the production store with an explicit integrity-verification policy.
+    pub fn open_production_with_verification(
+        root: impl AsRef<Path>,
+        target: &str,
+        remote_writes_enabled: bool,
+        remote_identity: Option<&str>,
+        verification: StartupVerification,
+    ) -> Result<Self, StoreError> {
+        Self::open_internal(
+            root,
+            true,
+            Some((target, remote_writes_enabled, remote_identity)),
+            verification,
         )
     }
 
@@ -283,6 +340,7 @@ impl Store {
         root: impl AsRef<Path>,
         production_owner: bool,
         activation: Option<(&str, bool, Option<&str>)>,
+        verification: StartupVerification,
     ) -> Result<Self, StoreError> {
         let root = root.as_ref();
         prepare_private_root(root)?;
@@ -292,7 +350,15 @@ impl Store {
         ensure_private_database_file(&database_path)?;
         let mut connection = open_connection(&database_path)?;
         schema::initialize(&mut connection)?;
-        verify_connection(&connection)?;
+        match verification {
+            StartupVerification::Sync => verify_connection(&connection)?,
+            StartupVerification::Deferred => eprintln!(
+                "nmem-edge startup integrity verification deferred: serving first, scanning in the background"
+            ),
+            StartupVerification::Skip => eprintln!(
+                "nmem-edge startup integrity verification disabled (NMEM_EDGE_STARTUP_VERIFY=off)"
+            ),
+        }
         if let Some((target, remote_writes_enabled, remote_identity)) = activation {
             operator::require_activation_authority(
                 &connection,

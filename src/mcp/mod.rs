@@ -290,16 +290,34 @@ impl McpService {
             ),
             _ => Arc::new(UnavailableAiProvider),
         };
+        // The integrity check is a full-database scan; on a slow volume it must
+        // not hold the listeners hostage (2026-12-21: an hour of downtime per
+        // restart). Defer it to a background task unless asked otherwise.
+        let verification = crate::store::StartupVerification::from_env();
         let store = if config.production_owner {
-            Store::open_production(
+            Store::open_production_with_verification(
                 &config.state_root,
                 crate::operator::PRODUCTION_TARGET,
                 config.remote_writes_enabled,
                 config.remote_identity.as_deref(),
+                verification,
             )?
         } else {
-            Store::open(&config.state_root)?
+            Store::open_with_verification(&config.state_root, verification)?
         };
+        if verification == crate::store::StartupVerification::Deferred {
+            let verify = store.clone();
+            tokio::spawn(async move {
+                // Let the listeners bind and the lane settle first.
+                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                match verify.verify_integrity().await {
+                    Ok(()) => eprintln!("nmem-edge background integrity verification passed"),
+                    Err(error) => eprintln!(
+                        "nmem-edge background integrity verification FAILED: {error} (store flagged unverified)"
+                    ),
+                }
+            });
+        }
         let local = ToolRegistry::with_provider(store.clone(), ai)
             .map_err(|error| ServiceError::Registry(error.to_string()))?;
         let handler: Arc<dyn ToolHandler> = if config.owner_gateway() {
