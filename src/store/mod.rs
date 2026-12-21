@@ -247,6 +247,8 @@ struct StoreInner {
     local_work_tx: watch::Sender<u64>,
     phase_metrics: StorePhaseMetrics,
     integrity_verified: AtomicBool,
+    /// Serialises writers inside this process; SQLite allows only one anyway.
+    write_gate: tokio::sync::Mutex<()>,
 }
 
 #[derive(Clone)]
@@ -337,6 +339,7 @@ impl Store {
                 local_work_tx,
                 phase_metrics: StorePhaseMetrics::default(),
                 integrity_verified: AtomicBool::new(true),
+                write_gate: tokio::sync::Mutex::new(()),
             }),
         })
     }
@@ -393,7 +396,7 @@ impl Store {
                 "session capacity must be positive".to_string(),
             ));
         }
-        self.run_blocking(move |inner| {
+        self.run_blocking_write(move |inner| {
             let mut connection = inner.connection()?;
             let transaction =
                 connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -541,7 +544,7 @@ impl Store {
         let edge_id = edge_id.to_string();
         let remote_identity = remote_identity.to_string();
         let remote_id = remote_id.to_string();
-        self.run_blocking(move |inner| {
+        self.run_blocking_write(move |inner| {
             let mut connection = inner.connection()?;
             let transaction =
                 connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -609,7 +612,7 @@ impl Store {
     }
 
     pub async fn claim_outbox(&self, fence: FenceToken) -> Result<Option<OutboxClaim>, StoreError> {
-        self.run_blocking(move |inner| {
+        self.run_blocking_write(move |inner| {
             let mut connection = inner.connection()?;
             let transaction =
                 connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -651,7 +654,7 @@ impl Store {
     ) -> Result<(), StoreError> {
         let claim = claim.clone();
         let result_digest = result_digest.to_string();
-        self.run_blocking(move |inner| {
+        self.run_blocking_write(move |inner| {
             let mut connection = inner.connection()?;
             let transaction =
                 connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -677,7 +680,7 @@ impl Store {
     }
 
     pub async fn create_tombstone(&self, request: TombstoneRequest) -> Result<(), StoreError> {
-        self.run_blocking(move |inner| {
+        self.run_blocking_write(move |inner| {
             if request.base_digest.len() != 64 {
                 return Err(StoreError::Corrupt(
                     "tombstone base digest must be SHA-256".to_string(),
@@ -790,7 +793,7 @@ impl Store {
         now_unix_ms: i64,
     ) -> Result<(), StoreError> {
         let remote_identity = remote_identity.to_string();
-        self.run_blocking(move |inner| {
+        self.run_blocking_write(move |inner| {
             let mut connection = inner.connection()?;
             let transaction =
                 connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1106,6 +1109,31 @@ impl Store {
         verify_connection(&connection)
     }
 
+    /// Runs one *write* operation, serialised against other writers in this
+    /// process.
+    ///
+    /// SQLite already allows a single writer; letting several blocking tasks
+    /// race for `BEGIN IMMEDIATE` on a slow volume (a loop-mounted image with
+    /// 10ms random reads) turned routine contention into `database is locked`
+    /// and, on 2026-12-21, into a fatal exit. Queue here, and keep
+    /// `busy_timeout` for the other processes that share the store.
+    async fn run_blocking_write<T, F>(&self, operation: F) -> Result<T, StoreError>
+    where
+        T: Send + 'static,
+        F: FnOnce(Arc<StoreInner>) -> Result<T, StoreError> + Send + 'static,
+    {
+        let waited = Instant::now();
+        let _gate = self.inner.write_gate.lock().await;
+        if waited.elapsed() > Duration::from_secs(1) {
+            eprintln!(
+                "nmem-edge store write queued {:?} behind another writer",
+                waited.elapsed()
+            );
+        }
+        self.run_blocking(operation).await
+    }
+
+    /// Runs one store operation on a blocking thread.
     async fn run_blocking<T, F>(&self, operation: F) -> Result<T, StoreError>
     where
         T: Send + 'static,
@@ -1471,6 +1499,18 @@ fn open_connection(path: &Path) -> Result<Connection, StoreError> {
     Ok(connection)
 }
 
+/// Is this error "another writer holds the lock", i.e. worth retrying rather
+/// than reporting to the caller?
+pub(crate) fn is_busy(error: &StoreError) -> bool {
+    match error {
+        StoreError::Sqlite(rusqlite::Error::SqliteFailure(code, _)) => matches!(
+            code.code,
+            ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked
+        ),
+        _ => false,
+    }
+}
+
 fn is_integrity_failure(error: &StoreError) -> bool {
     match error {
         StoreError::Corrupt(_) | StoreError::UnsupportedSchema { .. } => true,
@@ -1695,4 +1735,46 @@ fn is_constraint(error: &rusqlite::Error) -> bool {
         rusqlite::Error::SqliteFailure(code, _)
             if code.code == rusqlite::ErrorCode::ConstraintViolation
     )
+}
+
+#[cfg(test)]
+mod write_lock_tests {
+    use super::*;
+
+    fn temp_db() -> (tempfile::TempDir, PathBuf) {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join("store.sqlite3");
+        let connection = Connection::open(&path).expect("open");
+        connection
+            .execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")
+            .expect("schema");
+        (directory, path)
+    }
+
+    /// Short timeout so the first attempt fails fast, like a saturated volume.
+    fn contender(path: &Path) -> Connection {
+        let connection = Connection::open(path).expect("open");
+        connection
+            .busy_timeout(Duration::from_millis(10))
+            .expect("busy timeout");
+        connection
+    }
+
+    /// A competing writer must be an error the lane can defer, not a panic and
+    /// not an "integrity" verdict that disables the store.
+    #[test]
+    fn a_competing_writer_is_busy_not_corruption() {
+        let (_directory, path) = temp_db();
+        let mut holder = Connection::open(&path).expect("open");
+        let _guard = holder
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .expect("holder transaction");
+        let mut hopeful = contender(&path);
+        let error = hopeful
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .expect_err("second writer is rejected while the lock is held");
+        let error = StoreError::Sqlite(error);
+        assert!(is_busy(&error), "expected busy, got {error}");
+        assert!(!is_integrity_failure(&error));
+    }
 }

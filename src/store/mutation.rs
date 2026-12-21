@@ -241,7 +241,7 @@ impl Store {
             ));
         }
         let operation_id = operation_id.to_string();
-        self.run_blocking(move |inner| read_operation_sync(&inner, &operation_id))
+        self.run_blocking_write(move |inner| read_operation_sync(&inner, &operation_id))
             .await
     }
 }

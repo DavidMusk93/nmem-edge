@@ -83,7 +83,7 @@ impl Store {
         &self,
         now_unix_ms: i64,
     ) -> Result<Option<MemoryClassificationJob>, StoreError> {
-        self.run_blocking(move |inner| {
+        self.run_blocking_write(move |inner| {
             let mut connection = inner.connection()?;
             let transaction =
                 connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -195,7 +195,7 @@ impl Store {
         now_unix_ms: i64,
     ) -> Result<(), StoreError> {
         let suggested_unit_type = suggested_unit_type.to_string();
-        self.run_blocking(move |inner| {
+        self.run_blocking_write(move |inner| {
             let mut connection = inner.connection()?;
             let transaction =
                 connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -274,7 +274,7 @@ impl Store {
         now_unix_ms: i64,
     ) -> Result<(), StoreError> {
         let error_class = error_class.to_string();
-        self.run_blocking(move |inner| {
+        self.run_blocking_write(move |inner| {
             let mut connection = inner.connection()?;
             let transaction =
                 connection.transaction_with_behavior(TransactionBehavior::Immediate)?;

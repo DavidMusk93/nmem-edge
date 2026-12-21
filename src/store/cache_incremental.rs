@@ -102,7 +102,7 @@ impl Store {
             .map(|checkpoint| checkpoint.completed_at_unix_ms);
         let identity = remote_identity.to_owned();
         let interval = interval.max(DAILY_FALLBACK);
-        self.run_blocking(move |inner| {
+        self.run_blocking_write(move |inner| {
             let mut connection = inner.connection()?;
             let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
             super::require_current_process(&transaction, inner.process_generation)?;
@@ -141,7 +141,7 @@ impl Store {
         }
         let identity = remote_identity.to_owned();
         let space = space_id.to_owned();
-        self.run_blocking(move |inner| {
+        self.run_blocking_write(move |inner| {
             let mut connection = inner.connection()?;
             let transaction =
                 connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -188,7 +188,7 @@ impl Store {
         repair: CacheReadRepair,
         now: i64,
     ) -> Result<(), StoreError> {
-        self.run_blocking(move |inner| {
+        self.run_blocking_write(move |inner| {
             let mut connection = inner.connection()?;
             let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
             super::require_current_process(&transaction, inner.process_generation)?;
@@ -259,7 +259,7 @@ impl Store {
         let space_id = repair.space_id.clone();
         let memory_id = repair.memory_id.clone();
         let generation = repair.generation;
-        self.run_blocking(move |inner| {
+        self.run_blocking_write(move |inner| {
             let mut connection = inner.connection()?;
             let transaction =
                 connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -394,7 +394,7 @@ impl Store {
                 ));
             }
         }
-        self.run_blocking(move |inner| {
+        self.run_blocking_write(move |inner| {
             let mut connection = inner.connection()?;
             let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
             super::require_current_process(&transaction, inner.process_generation)?;
@@ -530,7 +530,7 @@ impl Store {
             space_id.to_owned(),
             lane.to_owned(),
         );
-        self.run_blocking(move |inner| {
+        self.run_blocking_write(move |inner| {
             let mut connection = inner.connection()?;
             let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
             super::require_current_process(&transaction, inner.process_generation)?;

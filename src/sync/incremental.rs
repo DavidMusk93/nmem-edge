@@ -15,6 +15,15 @@ use super::{RemoteError, RemoteReplica, RemoteSession, SyncError};
 use crate::store::{CacheReadRepair, DiscoveryPage, Store};
 
 const POLL: Duration = Duration::from_secs(30);
+/// Pause after a write-lock collision survived the store's own retry budget.
+/// A collision is a reason to try again, never a reason to exit.
+const BUSY_BACKOFF: Duration = Duration::from_secs(5);
+
+/// Is this a transient write-lock collision (defer the round) rather than a real
+/// fault (bail out)? See `BUSY_BACKOFF`.
+fn deferrable(error: &SyncError) -> bool {
+    matches!(error, SyncError::Store(store_error) if crate::store::is_busy(store_error))
+}
 const PAGE_SIZE: usize = 64;
 const OVERLAP_MS: i64 = 5 * 60 * 1000;
 const SETTLE_MS: i64 = 2_000;
@@ -460,10 +469,23 @@ impl CacheSynchronizer {
             let mut notification = self.store.subscribe_local_work();
             loop {
                 let _ = *notification.borrow_and_update();
-                let rows = self
+                // A lock collision is transient by definition. Propagating it out of
+                // `run()` used to exit the whole process (systemd then waits 60s),
+                // which stalled the incremental lane and left the replica stale for
+                // days (2026-12-21). Defer the round instead.
+                let rows = match self
                     .store
                     .next_cache_repairs(&self.identity, runtime_now_unix_ms(), 4)
-                    .await?;
+                    .await
+                {
+                    Ok(rows) => rows,
+                    Err(error) if crate::store::is_busy(&error) => {
+                        eprintln!("nmem-edge cache read repair deferred: {error}");
+                        tokio::time::sleep(BUSY_BACKOFF).await;
+                        continue;
+                    }
+                    Err(error) => return Err(error.into()),
+                };
                 if rows.is_empty() {
                     tokio::select! {
                         changed = notification.changed() => {
@@ -473,7 +495,7 @@ impl CacheSynchronizer {
                     }
                     continue;
                 }
-                futures_util::future::join_all(rows.into_iter().map(|row| {
+                let outcomes = futures_util::future::join_all(rows.into_iter().map(|row| {
                     let sync = Arc::clone(&self);
                     async move {
                         let repaired = sync.repair(row.clone(), runtime_now_unix_ms()).await;
@@ -481,16 +503,35 @@ impl CacheSynchronizer {
                             eprintln!("nmem-edge cache_read_repair_error: {error}");
                         }
                         if !matches!(repaired, Ok(true)) {
-                            sync.store
+                            if let Err(error) = sync
+                                .store
                                 .retry_cache_repair(row, runtime_now_unix_ms())
-                                .await?;
+                                .await
+                            {
+                                if crate::store::is_busy(&error) {
+                                    return Err(error.into());
+                                }
+                                eprintln!("nmem-edge cache_read_repair_retry_error: {error}");
+                            }
                         }
                         Ok::<(), SyncError>(())
                     }
                 }))
-                .await
-                .into_iter()
-                .collect::<Result<Vec<_>, _>>()?;
+                .await;
+                let mut deferred = false;
+                for outcome in outcomes {
+                    if let Err(error) = outcome {
+                        if deferrable(&error) {
+                            deferred = true;
+                        } else {
+                            return Err(error);
+                        }
+                    }
+                }
+                if deferred {
+                    eprintln!("nmem-edge cache read repair deferred: write lock busy");
+                    tokio::time::sleep(BUSY_BACKOFF).await;
+                }
             }
             #[allow(unreachable_code)]
             Ok::<(), SyncError>(())
@@ -535,7 +576,26 @@ fn iso_time(ms: i64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::iso_time;
+    use super::{deferrable, iso_time};
+    use crate::store::StoreError;
+
+    /// A lock collision must defer the round; only real faults may bail out.
+    #[test]
+    fn lock_collisions_are_deferrable_and_real_faults_are_not() {
+        let busy = super::SyncError::Store(StoreError::Sqlite(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error {
+                code: rusqlite::ErrorCode::DatabaseBusy,
+                extended_code: 5,
+            },
+            None,
+        )));
+        assert!(deferrable(&busy), "BUSY must defer, not exit: {busy}");
+        assert!(!deferrable(&super::SyncError::Policy(
+            "schema changed".into()
+        )));
+        assert!(!deferrable(&super::SyncError::Injected("fault")));
+    }
+
     #[test]
     fn cursor_time_roundtrips_boundaries_and_leap_days() {
         for ms in [-1, 0, 951_782_400_001, 1_793_546_825_123] {

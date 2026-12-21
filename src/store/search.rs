@@ -119,7 +119,7 @@ impl Store {
     }
 
     pub async fn rebuild_search_projection(&self) -> Result<(), StoreError> {
-        self.run_blocking(move |inner| {
+        self.run_blocking_write(move |inner| {
             let mut connection = inner.connection()?;
             let transaction =
                 connection.transaction_with_behavior(TransactionBehavior::Immediate)?;

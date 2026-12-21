@@ -32,7 +32,7 @@ impl Store {
         &self,
         attestation: ActivationAttestation,
     ) -> Result<bool, StoreError> {
-        self.run_blocking(move |inner| {
+        self.run_blocking_write(move |inner| {
             let mut connection = inner.connection()?;
             let transaction =
                 connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -174,7 +174,7 @@ impl Store {
     ) -> Result<bool, StoreError> {
         let target = target.to_string();
         let remote_identity = remote_identity.to_string();
-        self.run_blocking(move |inner| {
+        self.run_blocking_write(move |inner| {
             if !inner.production_owner {
                 return Err(StoreError::Activation(
                     "remote-write authorization requires production ownership".to_string(),
@@ -237,7 +237,7 @@ impl Store {
     ) -> Result<(), StoreError> {
         let target = target.to_string();
         let remote_identity = remote_identity.to_string();
-        self.run_blocking(move |inner| {
+        self.run_blocking_write(move |inner| {
             let mut connection = inner.connection()?;
             let transaction =
                 connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -307,7 +307,7 @@ impl Store {
             ));
         }
         let snapshot_id = snapshot_id.to_string();
-        self.run_blocking(move |inner| {
+        self.run_blocking_write(move |inner| {
             let mut connection = inner.connection()?;
             let transaction =
                 connection.transaction_with_behavior(TransactionBehavior::Immediate)?;

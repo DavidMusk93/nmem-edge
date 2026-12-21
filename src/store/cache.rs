@@ -89,7 +89,7 @@ impl Store {
             snapshot_digest: snapshot.digest.clone(),
             completed_at_unix_ms,
         };
-        self.run_blocking(move |inner| {
+        self.run_blocking_write(move |inner| {
             let mut connection = inner.connection()?;
             let transaction =
                 connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
