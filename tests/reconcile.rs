@@ -670,6 +670,81 @@ async fn authorized_reconciler<R: RemoteReplica + 'static>(
 }
 
 #[tokio::test]
+async fn push_outbox_batch_replays_acknowledged_effect_without_export() {
+    let temp = TempDir::new().unwrap();
+    let store = authorized_store(temp.path().join("state"));
+    let added = store
+        .memory_add(
+            memory_add_for("offline-push", "edge-offline", "offline content"),
+            MutationFault::None,
+        )
+        .await
+        .unwrap();
+    let remote = FakeRemote::default();
+    let mut reconciler = authorized_reconciler(store.clone(), remote.clone(), pool())
+        .await
+        .with_effect_export_verification(false);
+
+    let report = reconciler.push_outbox_batch(2_000, 16, 4).await.unwrap();
+
+    assert_eq!(report.outcome, SyncOutcome::Verified);
+    assert_eq!(report.verified, 1);
+    assert_eq!(remote.effect_calls(), 1);
+    assert_eq!(remote.checkpoints(), 1);
+    assert_eq!(remote.exports(), 0);
+    assert_eq!(store.counts().await.unwrap().outbox_pending, 0);
+    let status = store
+        .outbox_sync_status(&added.outbox_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(status.state, AttemptState::Verified);
+}
+
+#[tokio::test]
+async fn push_outbox_batch_never_replays_an_unknown_effect() {
+    let temp = TempDir::new().unwrap();
+    let store = authorized_store(temp.path().join("state"));
+    let added = store
+        .memory_add(
+            memory_add_for("unknown-push", "edge-unknown", "unknown content"),
+            MutationFault::None,
+        )
+        .await
+        .unwrap();
+    let remote = FakeRemote::default();
+    remote.return_unknown_effects(1, true);
+    let mut reconciler = authorized_reconciler(store.clone(), remote.clone(), pool())
+        .await
+        .with_effect_export_verification(false);
+
+    let first = reconciler.push_outbox_batch(2_000, 16, 4).await.unwrap();
+    assert_eq!(first.outcome, SyncOutcome::Pending);
+    assert_eq!(remote.effect_calls(), 1);
+    assert_eq!(remote.exports(), 0);
+    let status = store
+        .outbox_sync_status(&added.outbox_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(status.state, AttemptState::AwaitingSnapshot);
+
+    remote.complete_family("Memory");
+    let second = reconciler.push_outbox_batch(3_000, 16, 4).await.unwrap();
+    assert_eq!(second.outcome, SyncOutcome::Verified);
+    assert_eq!(
+        remote.effect_calls(),
+        1,
+        "unknown effect must not be replayed"
+    );
+    assert!(
+        remote.exports() >= 1,
+        "snapshot recovery verifies ambiguity"
+    );
+    assert_eq!(store.counts().await.unwrap().outbox_pending, 0);
+}
+
+#[tokio::test]
 async fn remote_effects_require_owner_approved_write_authority() {
     let temp = TempDir::new().unwrap();
     let store = Store::open(temp.path().join("state")).unwrap();

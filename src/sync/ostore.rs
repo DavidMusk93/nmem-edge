@@ -978,6 +978,7 @@ impl TickReport {
         self.outcome.deleted += outcome.deleted;
         self.outcome.unresolved += outcome.unresolved;
         self.outcome.labels += outcome.labels;
+        self.outcome.deferred += outcome.deferred;
         self.unresolved = self.outcome.unresolved;
     }
 

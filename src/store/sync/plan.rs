@@ -18,6 +18,38 @@ use crate::store::{object_exists, schema, search, StoreError, StoreInner};
 
 const TOMBSTONE_RETENTION_MS: i64 = 90 * 24 * 60 * 60 * 1_000;
 
+pub(in crate::store) fn begin_push_run_sync(
+    inner: &StoreInner,
+    remote_identity: &str,
+    now_unix_ms: i64,
+) -> Result<String, StoreError> {
+    let mut connection = inner.connection()?;
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    require_current_process(&transaction, inner.process_generation)?;
+    let run_id = format!("push_{}", Uuid::new_v4().simple());
+    transaction.execute(
+        "INSERT INTO sync_runs(
+            run_id, remote_identity, snapshot_id, snapshot_digest, checkpoint,
+            state, fencing_generation, created_at_unix_ms, updated_at_unix_ms
+         ) VALUES(?1, ?2, NULL, NULL, NULL, 'planned', ?3, ?4, ?4)",
+        params![
+            run_id,
+            remote_identity,
+            inner.process_generation,
+            now_unix_ms
+        ],
+    )?;
+    append_run_transition(
+        &transaction,
+        &run_id,
+        "planned",
+        Some("push_outbox"),
+        now_unix_ms,
+    )?;
+    transaction.commit()?;
+    Ok(run_id)
+}
+
 pub(super) fn begin_sync_run_sync(
     inner: &StoreInner,
     snapshot: &VerifiedSnapshot,
@@ -370,7 +402,7 @@ pub(super) fn persist_snapshot_object(
     Ok(())
 }
 
-pub(super) fn read_base(
+pub(in crate::store) fn read_base(
     transaction: &Transaction<'_>,
     edge_id: &str,
 ) -> Result<Candidate, StoreError> {
@@ -387,7 +419,7 @@ pub(super) fn read_base(
         .map(|candidate| candidate.unwrap_or(Candidate::Missing))
 }
 
-pub(super) fn read_local_candidate(
+pub(in crate::store) fn read_local_candidate(
     transaction: &Transaction<'_>,
     edge_id: &str,
 ) -> Result<Candidate, StoreError> {
@@ -697,7 +729,7 @@ pub(in crate::store) fn apply_remote_candidate(
     Ok(())
 }
 
-pub(super) fn upsert_sync_base(
+pub(in crate::store) fn upsert_sync_base(
     transaction: &Transaction<'_>,
     edge_id: &str,
     candidate: &Candidate,

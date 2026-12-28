@@ -158,11 +158,11 @@ pub(super) async fn capability_passport_from_snapshot(
         observed_at_unix_ms,
         store_generation: snapshot.store.map(|store| store.store_generation),
         dimensions: CapabilityDimensions {
-            local_write: if state.config.owner_gateway() {
+            local_write: if state.config.owner_gateway() && !state.config.remote_writes_enabled {
                 LocalWriteCapability {
                     status: CapabilityStatus::Disabled,
-                    reason: "owner_required_for_writes",
-                    next_safe_action: Some(NextSafeAction::RestoreRemoteTransport),
+                    reason: "owner_writes_disabled",
+                    next_safe_action: None,
                     durable: false,
                 }
             } else {
@@ -182,17 +182,28 @@ pub(super) async fn capability_passport_from_snapshot(
                 provider_tools_capability(snapshot.metrics.provider_configured)
             },
             remote_convergence: if state.config.owner_gateway() {
+                let pending = snapshot.store.map(|store| store.outbox_pending);
+                let pending_writes = pending.unwrap_or_default() != 0;
                 RemoteConvergenceCapability {
-                    status: CapabilityStatus::Disabled,
-                    reason: "owner_queries_do_not_wait_for_cache",
-                    next_safe_action: None,
+                    status: if pending_writes {
+                        CapabilityStatus::Degraded
+                    } else {
+                        CapabilityStatus::Disabled
+                    },
+                    reason: if pending_writes {
+                        "local_writes_pending_remote_convergence"
+                    } else {
+                        "owner_queries_do_not_wait_for_cache"
+                    },
+                    next_safe_action: pending_writes
+                        .then_some(NextSafeAction::WaitForRemoteConvergence),
                     synchronization_enabled: sync.enabled,
                     remote_writes_enabled: snapshot.metrics.remote_writes_enabled,
                     tailscale: snapshot.metrics.tailscale.as_str(),
                     cloudflare: snapshot.metrics.cloudflare.as_str(),
                     lag_generations: None,
-                    pending_operations: snapshot.store.map(|store| store.outbox_pending),
-                    stalled_epochs: 0,
+                    pending_operations: pending,
+                    stalled_epochs: sync.stalled_epochs,
                     verified: false,
                     verified_at_unix_ms: None,
                     evidence_age_ms: None,

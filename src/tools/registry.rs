@@ -188,6 +188,10 @@ impl ToolRegistry {
         &self.read_handler_names
     }
 
+    pub(crate) fn supports_local_write(&self, name: &str) -> bool {
+        self.handler_names.contains(name) && !self.read_handler_names.contains(name)
+    }
+
     pub fn mem_fs_read_actions(&self) -> &BTreeSet<String> {
         &self.mem_fs_read_actions
     }

@@ -69,12 +69,13 @@ async fn serve(args: Arguments) -> Result<(), Box<dyn Error>> {
         let store = service
             .store()
             .ok_or("production MCP service did not expose its store")?;
-        // Only the audited local-owner engine needs outbox write authority.
-        // The standard gateway forwards directly and has no replay worker.
+        // Local-owner mode always replays its outbox; the gateway role needs
+        // the same authority for durable writes accepted while the owner is
+        // unavailable.
         if let Some(identity) = config
             .remote_identity
             .as_deref()
-            .filter(|_| !config.owner_gateway())
+            .filter(|_| !config.owner_gateway() || config.remote_writes_enabled)
         {
             let now_unix_ms = SystemTime::now()
                 .duration_since(UNIX_EPOCH)

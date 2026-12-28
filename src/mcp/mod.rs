@@ -540,7 +540,7 @@ async fn readyz(
                 "configured": snapshot.metrics.provider_configured
             },
             "synchronization": {
-                "enabled": !state.config.owner_gateway() && state.sync_status.snapshot().enabled,
+                "enabled": state.sync_status.snapshot().enabled,
                 "remote_writes_enabled": snapshot.metrics.remote_writes_enabled,
                 "lag_generations": snapshot.metrics.remote_convergence_applicable.then_some(sync_lag_generations),
                 "unresolved_conflicts": unresolved_conflicts

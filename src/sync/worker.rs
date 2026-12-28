@@ -32,6 +32,9 @@ const PENDING_RETRY: Duration = Duration::from_secs(2);
 /// Unreachable transports back off, but never as far as the full anti-entropy
 /// interval: a reachable owner should recover within minutes.
 const OFFLINE_RETRY_CEILING: Duration = Duration::from_secs(5 * 60);
+const OUTBOX_RETRY_MIN: Duration = Duration::from_secs(1);
+const OUTBOX_RETRY_MAX: Duration = Duration::from_secs(30);
+const OUTBOX_IDLE_RECHECK: Duration = Duration::from_secs(60);
 /// Maximum doubling steps for the stalled-epoch backoff; the delay saturates at
 /// the caller's ceiling rather than growing without bound.
 const STALL_BACKOFF_MAX_SHIFT: u32 = 16;
@@ -68,6 +71,7 @@ impl<T> Drop for AbortTask<T> {
 pub struct SyncWorker {
     store: Store,
     reconciler: Reconciler<HttpRemoteReplica>,
+    outbox: Option<Reconciler<HttpRemoteReplica>>,
     event_source: HttpEventSource,
     event_hints: RefreshHints,
     status: SyncRuntimeStatus,
@@ -357,17 +361,16 @@ impl SyncWorker {
         };
         let event_source = remote.event_source();
         let event_hints = RefreshHints::new(MAX_EVENT_BYTES);
-        let transports = TransportPool::new(
-            remote_identity,
-            [TransportKind::Tailscale, TransportKind::Cloudflare],
-            CircuitConfig::default(),
-        )
-        .map_err(SyncError::from)?;
-        let status = SyncRuntimeStatus::enabled(if config.owner_gateway() {
-            1
-        } else {
-            config.sync_max_in_flight
-        });
+        let make_pool = || {
+            TransportPool::new(
+                remote_identity,
+                [TransportKind::Tailscale, TransportKind::Cloudflare],
+                CircuitConfig::default(),
+            )
+            .map_err(SyncError::from)
+        };
+        let transports = make_pool()?;
+        let status = SyncRuntimeStatus::enabled(config.sync_max_in_flight);
         let reconciler = if config.owner_gateway() {
             Reconciler::new(store.clone(), remote, transports)
         } else {
@@ -378,10 +381,28 @@ impl SyncWorker {
         }
         .with_progress(status.clone())
         .with_effect_export_verification(config.effect_export_verification);
+        let outbox = if config.owner_gateway() && config.remote_writes_enabled {
+            let authority = store
+                .remote_write_authority(PRODUCTION_TARGET, remote_identity)
+                .await?;
+            Some(
+                Reconciler::with_remote_write_authority(
+                    store.clone(),
+                    make_remote()?,
+                    make_pool()?,
+                    authority,
+                )?
+                .with_progress(status.clone())
+                .with_effect_export_verification(config.effect_export_verification),
+            )
+        } else {
+            None
+        };
         Ok((
             Self {
                 store,
                 reconciler,
+                outbox,
                 event_source,
                 event_hints,
                 status: status.clone(),
@@ -401,16 +422,37 @@ impl SyncWorker {
                 .incremental
                 .take()
                 .ok_or(SyncWorkerError::IncompleteConfig)?;
-            tokio::try_join!(
-                incremental.run(),
-                super::cache_worker::run(
-                    self.store,
-                    self.reconciler,
-                    self.status,
-                    self.repair_interval,
-                ),
-            )
-            .map_err(SyncWorkerError::from)?;
+            let store = self.store.clone();
+            let status = self.status.clone();
+            let batch_size = self.batch_size;
+            let max_in_flight = self.max_in_flight;
+            match self.outbox.take() {
+                Some(outbox) => {
+                    tokio::try_join!(
+                        incremental.run(),
+                        super::cache_worker::run(
+                            self.store,
+                            self.reconciler,
+                            self.status,
+                            self.repair_interval,
+                        ),
+                        run_gateway_outbox(outbox, store, status, batch_size, max_in_flight),
+                    )
+                    .map_err(SyncWorkerError::from)?;
+                }
+                None => {
+                    tokio::try_join!(
+                        incremental.run(),
+                        super::cache_worker::run(
+                            self.store,
+                            self.reconciler,
+                            self.status,
+                            self.repair_interval,
+                        ),
+                    )
+                    .map_err(SyncWorkerError::from)?;
+                }
+            }
             return Ok(());
         }
         let mut local_rx = self.store.subscribe_local_work();
@@ -574,6 +616,120 @@ impl SyncWorker {
                 .set_next_repair_at(scheduler.next_repair_at_unix_ms(), now_unix_ms());
         }
     }
+}
+
+async fn run_gateway_outbox(
+    mut reconciler: Reconciler<HttpRemoteReplica>,
+    store: Store,
+    status: SyncRuntimeStatus,
+    batch_size: usize,
+    max_in_flight: usize,
+) -> Result<(), SyncError> {
+    let mut local_rx = store.subscribe_local_work();
+    let mut retry_at: Option<Instant> = None;
+    let mut retry_delay = OUTBOX_RETRY_MIN;
+    loop {
+        if let Some(at) = retry_at.take() {
+            let now = Instant::now();
+            if now < at {
+                tokio::time::sleep(at.saturating_duration_since(now)).await;
+            }
+        }
+        let now = now_unix_ms();
+        if let Ok(expired) = store.expire_stalled_sync_attempts(now).await {
+            if expired > 0 {
+                eprintln!("nmem-edge outbox synchronization settled {expired} stalled attempt(s)");
+            }
+        }
+        let backlog = store.sync_backlog(now).await?;
+        let recoverable = if backlog.pending > 0 {
+            store.recoverable_sync_attempt(now).await?.is_some()
+        } else {
+            false
+        };
+        if backlog.pending == 0 && !recoverable {
+            wait_for_outbox_wake(&mut local_rx).await?;
+            continue;
+        }
+        if !recoverable && store.next_outbox_batch(1).await?.is_empty() {
+            wait_for_outbox_wake(&mut local_rx).await?;
+            continue;
+        }
+        status.record_trigger(SyncTrigger::Local, None, now);
+        status.begin_epoch(&format!("outbox-{now}"), backlog.pending, now);
+        let result = reconciler
+            .push_outbox_batch(now, batch_size, max_in_flight)
+            .await;
+        let outcome = result.as_ref().ok().map(|report| report.outcome);
+        status.observe(reconciler.transport_pool(), outcome, now_unix_ms());
+        let remaining = store.sync_backlog(now_unix_ms()).await.ok();
+        match result {
+            Ok(report) => {
+                status.finish_epoch(
+                    report.outcome,
+                    report.verified,
+                    report.conflicts,
+                    remaining.as_ref().map_or(0, |backlog| backlog.pending),
+                    now_unix_ms(),
+                );
+                match report.outcome {
+                    SyncOutcome::Offline => {
+                        status.set_compatibility_state(
+                            CompatibilityState::Unreachable,
+                            now_unix_ms(),
+                        );
+                        retry_at = Some(Instant::now() + retry_delay);
+                        retry_delay = (retry_delay * 2).min(OUTBOX_RETRY_MAX);
+                    }
+                    SyncOutcome::PushBlocked => {
+                        status.set_compatibility_state(
+                            CompatibilityState::PushBlocked,
+                            now_unix_ms(),
+                        );
+                        retry_at = Some(Instant::now() + COMPATIBILITY_RETRY);
+                    }
+                    SyncOutcome::Pending => {
+                        retry_at = Some(Instant::now() + PENDING_RETRY);
+                    }
+                    _ => {
+                        retry_delay = OUTBOX_RETRY_MIN;
+                        if remaining
+                            .as_ref()
+                            .is_some_and(|backlog| backlog.pending > 0)
+                        {
+                            retry_at = Some(Instant::now() + PENDING_RETRY);
+                        }
+                    }
+                }
+            }
+            Err(error) => {
+                status.fail("outbox_sync_error", now_unix_ms());
+                eprintln!("nmem-edge outbox synchronization error: {error}");
+                if matches!(error, SyncError::CompatibilityBlocked { .. }) {
+                    status.set_compatibility_state(CompatibilityState::PushBlocked, now_unix_ms());
+                    retry_at = Some(Instant::now() + COMPATIBILITY_RETRY);
+                } else {
+                    retry_at = Some(Instant::now() + retry_delay);
+                    retry_delay = (retry_delay * 2).min(OUTBOX_RETRY_MAX);
+                }
+            }
+        }
+        release_unused_heap();
+    }
+}
+
+async fn wait_for_outbox_wake(local_rx: &mut watch::Receiver<u64>) -> Result<(), SyncError> {
+    tokio::select! {
+        changed = local_rx.changed() => {
+            changed.map_err(|_| {
+                SyncError::Store(StoreError::Corrupt(
+                    "local work notification channel closed".to_string(),
+                ))
+            })?;
+        }
+        _ = tokio::time::sleep(OUTBOX_IDLE_RECHECK) => {}
+    }
+    Ok(())
 }
 
 fn next_event_retry(current: Duration, connected: bool, elapsed: Duration) -> Duration {

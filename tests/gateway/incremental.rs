@@ -48,6 +48,10 @@ async fn acknowledged_write_wakes_incremental_worker_and_is_queryable_during_out
     rig.owner.incremental_fixture.store(1, Ordering::Relaxed);
     seed_backup(&rig.store).await;
     let checkpoint = rig.store.cache_checkpoint("owner").await.unwrap().unwrap();
+    rig.store
+        .authorize_configured_remote_writes(nmem_edge::operator::PRODUCTION_TARGET, "owner", 1)
+        .await
+        .unwrap();
     let (worker, _) = SyncWorker::production(&rig.config, rig.store.clone())
         .await
         .unwrap();

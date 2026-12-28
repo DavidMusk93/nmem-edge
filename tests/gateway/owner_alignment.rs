@@ -135,7 +135,7 @@ async fn current_revision_and_identity_guards_are_validated_and_preserved() {
 }
 
 #[tokio::test]
-async fn new_owner_reads_have_no_offline_backup_and_new_writes_are_never_dispatched() {
+async fn owner_only_tools_have_no_offline_backup() {
     let rig = Rig::new().await;
     seed_backup(&rig.store).await;
     rig.owner.status.store(503, Ordering::Relaxed);
@@ -153,9 +153,45 @@ async fn new_owner_reads_have_no_offline_backup_and_new_writes_are_never_dispatc
         )
         .await
         .unwrap_err();
-    assert!(error.message.contains("not dispatched"));
+    assert!(error.message.contains("no local backup"));
     assert!(rig.owner.calls.lock().unwrap().is_empty());
     assert_eq!(rig.store.counts().await.unwrap().outbox_pending, 0);
+}
+
+#[tokio::test]
+async fn owner_only_guards_do_not_silently_degrade_to_local_writes() {
+    let rig = Rig::new().await;
+    rig.owner.status.store(503, Ordering::Relaxed);
+    let gateway = rig.gateway();
+    let error = gateway
+        .call(
+            context(),
+            "memory_update",
+            json!({
+                "memory_id":"memory",
+                "expected_revision":format!("memory-state-v1:{}", "a".repeat(64)),
+                "content":"updated"
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(error.message.contains("requires the owner"));
+    let error = gateway
+        .call(
+            context(),
+            "memory_delete",
+            json!({"memory_ids":["short"],"expected_memory_ids":{"short":"canonical"}}),
+        )
+        .await
+        .unwrap_err();
+    assert!(error.message.contains("requires the owner"));
+    let error = gateway
+        .call(context(), "report_skill_outcome", json!({
+            "skill_id":"skill","skill_version":1,"outcome":"completed","request_id":"report-once"
+        })).await.unwrap_err();
+    assert!(error.message.contains("requires the owner"));
+    assert_eq!(rig.store.counts().await.unwrap().outbox_pending, 0);
+    assert_eq!(rig.store.counts().await.unwrap().operations, 0);
 }
 
 #[tokio::test]

@@ -249,6 +249,7 @@ impl OwnerGateway {
             TransportKind::Tailscale => TransportKind::Cloudflare,
             TransportKind::Cloudflare => TransportKind::Tailscale,
         });
+        let mut write_dispatched = false;
         loop {
             let choice = match (prepared.take(), alternate) {
                 (Some(owner), _) => Some(owner),
@@ -283,9 +284,9 @@ impl OwnerGateway {
             };
             if budget.is_zero() {
                 if !read_only {
-                    return Err(ToolCallError::new(
-                        "owner write deadline exhausted before dispatch",
-                    ));
+                    // No owner write crossed the dispatch boundary; the durable
+                    // local outbox can still accept it.
+                    break;
                 }
                 continue;
             }
@@ -305,6 +306,9 @@ impl OwnerGateway {
             }
             // Reads have a total owner-attempt budget; writes can use the
             // remaining request deadline, but cross the dispatch boundary once.
+            if !read_only {
+                write_dispatched = true;
+            }
             let result = timeout(
                 budget,
                 self.remote
@@ -362,9 +366,14 @@ impl OwnerGateway {
             }
         }
         if !read_only {
-            return Err(ToolCallError::new(
-                "owner is unavailable; write was not dispatched",
-            ));
+            if write_dispatched {
+                return Err(ToolCallError::new(
+                    "owner write outcome is unknown after dispatch; inspect the owner before retrying",
+                ));
+            }
+            return self
+                .local_write_fallback(context, name, arguments, trace)
+                .await;
         }
         if !self.local.read_handler_names().contains(name) && name != "mem_fs" {
             return Err(ToolCallError::new(
@@ -396,6 +405,49 @@ impl OwnerGateway {
         .map_err(tool_error)?;
         result["_meta"]["nmem-edge"]["change_log_complete"] = json!(false);
         Ok(result)
+    }
+
+    async fn local_write_fallback(
+        &self,
+        context: ToolContext,
+        name: &str,
+        arguments: Value,
+        trace: ExecutionTrace,
+    ) -> Result<Value, ToolCallError> {
+        if !self.local.supports_local_write(name) {
+            return Err(ToolCallError::new(
+                "owner is unavailable; this tool has no local backup",
+            ));
+        }
+        validate_local_fallback_guards(name, &arguments)?;
+        trace.set(ToolExecution::Backup);
+        let mut result = self.local.call(context, name, arguments).await?;
+        if let Some(metadata) = result
+            .get_mut("_meta")
+            .and_then(|value| value.get_mut("nmem-edge"))
+            .and_then(Value::as_object_mut)
+        {
+            metadata.insert("fallback_mode".to_string(), json!("owner_unavailable"));
+        }
+        Ok(result)
+    }
+}
+
+fn validate_local_fallback_guards(name: &str, arguments: &Value) -> Result<(), ToolCallError> {
+    let present = |field: &str| arguments.get(field).is_some_and(|value| !value.is_null());
+    match name {
+        "memory_update" if present("expected_revision") => Err(ToolCallError::new(
+            "owner is unavailable; memory_update expected_revision requires the owner",
+        )),
+        "memory_delete" if present("expected_memory_id") || present("expected_memory_ids") => {
+            Err(ToolCallError::new(
+                "owner is unavailable; memory_delete expected_memory_id(s) requires the owner",
+            ))
+        }
+        "report_skill_outcome" if present("request_id") => Err(ToolCallError::new(
+            "owner is unavailable; report_skill_outcome request_id requires the owner",
+        )),
+        _ => Ok(()),
     }
 }
 

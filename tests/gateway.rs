@@ -253,6 +253,10 @@ async fn export(State(owner): State<Arc<Owner>>) -> StatusCode {
     StatusCode::INTERNAL_SERVER_ERROR
 }
 
+async fn checkpoint() -> Json<Value> {
+    Json(json!({"success": true, "checkpointed": true}))
+}
+
 struct Rig {
     _temp: TempDir,
     task: tokio::task::JoinHandle<()>,
@@ -273,6 +277,8 @@ impl Rig {
         let router = Router::new()
             .route("/mcp", post(mcp))
             .route("/admin/export", post(export))
+            .route("/data/checkpoint", post(checkpoint))
+            .route("/data/export/download", get(export))
             .route("/fs/find", get(creation_page))
             .route("/fs/stat", get(file_stat))
             .route("/agent/feed/events", get(timeline_page))
@@ -517,7 +523,7 @@ async fn responsive_owner_with_slow_handshake_is_not_mistaken_for_outage() {
 }
 
 #[tokio::test]
-async fn outage_reads_complete_backup_but_never_accepts_offline_writes() {
+async fn outage_reads_complete_backup_and_local_writes_commit_durably() {
     let rig = Rig::new().await;
     seed_backup(&rig.store).await;
     rig.owner.status.store(503, Ordering::Relaxed);
@@ -538,20 +544,120 @@ async fn outage_reads_complete_backup_but_never_accepts_offline_writes() {
         reply["_meta"]["nmem-edge"]["fallback_mode"],
         "owner_unavailable"
     );
-    assert!(gateway
+    let written = gateway
         .call(context(), "memory_add", json!({"content":"offline"}))
         .await
-        .unwrap_err()
-        .message
-        .contains("not dispatched"));
-    assert_eq!(rig.store.counts().await.unwrap().outbox_pending, 0);
+        .unwrap();
+    assert_eq!(written["isError"], false);
+    assert_eq!(written["_meta"]["nmem-edge"]["execution_source"], "local");
+    assert_eq!(
+        written["_meta"]["nmem-edge"]["fallback_mode"],
+        "owner_unavailable"
+    );
+    assert_eq!(
+        written["_meta"]["nmem-edge"]["mutation"]["local"]["state"],
+        "committed"
+    );
+    assert_eq!(
+        written["_meta"]["nmem-edge"]["mutation"]["remote"]["state"],
+        "queued"
+    );
+    let payload: Value =
+        serde_json::from_str(written["content"][0]["text"].as_str().unwrap()).unwrap();
+    let memory_id = payload["memory_id"].as_str().unwrap();
+    let stored = rig
+        .store
+        .read_object("default", memory_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.canonical["content"], "offline");
+    assert_eq!(rig.store.counts().await.unwrap().outbox_pending, 1);
     assert_eq!(rig.owner.writes.load(Ordering::Relaxed), 0);
+    let read_back = gateway
+        .call(
+            context(),
+            "get_memory_by_id",
+            json!({"memory_id":memory_id}),
+        )
+        .await
+        .unwrap();
+    assert!(read_back["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("offline"));
     assert!(rig
         .store
         .cache_checkpoint("different-owner")
         .await
         .unwrap()
         .is_none());
+}
+
+#[tokio::test]
+async fn offline_local_write_replays_after_owner_recovers_without_export() {
+    use nmem_edge::sync::worker::SyncWorker;
+    let rig = Rig::new().await;
+    seed_backup(&rig.store).await;
+    rig.store
+        .authorize_configured_remote_writes(nmem_edge::operator::PRODUCTION_TARGET, "owner", 1)
+        .await
+        .unwrap();
+    rig.owner.status.store(503, Ordering::Relaxed);
+    let (worker, _) = SyncWorker::production(&rig.config, rig.store.clone())
+        .await
+        .unwrap();
+    let task = tokio::spawn(worker.run());
+    let written = rig
+        .gateway()
+        .call(context(), "memory_add", json!({"content":"queued offline"}))
+        .await
+        .unwrap();
+    assert_eq!(
+        written["_meta"]["nmem-edge"]["mutation"]["remote"]["state"],
+        "queued"
+    );
+    assert_eq!(rig.store.counts().await.unwrap().outbox_pending, 1);
+    assert_eq!(rig.owner.writes.load(Ordering::Relaxed), 0);
+
+    rig.owner.status.store(0, Ordering::Relaxed);
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            if rig.store.counts().await.unwrap().outbox_pending == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("outbox should drain after owner recovery");
+    assert_eq!(rig.owner.writes.load(Ordering::Relaxed), 1);
+    assert_eq!(rig.owner.exports.load(Ordering::Relaxed), 0);
+    assert_eq!(rig.store.counts().await.unwrap().outbox_applied, 1);
+    task.abort();
+    let _ = task.await;
+}
+
+#[tokio::test]
+async fn offline_source_derived_write_still_requires_the_owner() {
+    let rig = Rig::new().await;
+    rig.owner.status.store(503, Ordering::Relaxed);
+    let error = rig
+        .gateway()
+        .call(
+            context(),
+            "memory_add",
+            json!({
+                "content":"derived",
+                "write_intent":{"version":1,"kind":"source_derived","assessment":"source_support",
+                    "source":{"kind":"thread","thread_id":"thread","message_ids":["message"]}}
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(error.message.contains("authoritative server assessment"));
+    assert_eq!(rig.store.counts().await.unwrap().outbox_pending, 0);
+    assert_eq!(rig.store.counts().await.unwrap().operations, 0);
 }
 
 #[tokio::test]

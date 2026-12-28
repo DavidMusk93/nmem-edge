@@ -1,5 +1,7 @@
 use crate::store::Store;
 use std::sync::Arc;
+use std::time::Duration;
+use tokio::time::timeout;
 
 use super::compatibility::{CompatibilityState, DirectionCompatibility};
 use super::merge::{Candidate, MergeAction, RemoteCandidate};
@@ -123,6 +125,97 @@ impl<R: RemoteReplica + 'static> Reconciler<R> {
             .await?;
         self.store.complete_cache_pull(&snapshot, completed).await?;
         Ok(true)
+    }
+
+    /// Replays locally accepted outbox effects without downloading a snapshot.
+    ///
+    /// The ostore delta lane owns steady-state remote-to-edge freshness. The
+    /// acknowledgement and checkpoint settle exact and conflict-preserving
+    /// effects unless export verification was explicitly configured; an
+    /// ambiguous exact effect is recovered by the snapshot path on a later
+    /// epoch.
+    pub async fn push_outbox_batch(
+        &mut self,
+        now_unix_ms: i64,
+        batch_size: usize,
+        max_in_flight: usize,
+    ) -> Result<SyncBatchReport, SyncError> {
+        let backlog = self.store.sync_backlog(now_unix_ms).await?;
+        let recoverable = self
+            .store
+            .recoverable_sync_attempt(now_unix_ms)
+            .await?
+            .is_some();
+        if backlog.pending == 0 && !recoverable {
+            return Ok(SyncBatchReport {
+                outcome: SyncOutcome::Idle,
+                run_id: None,
+                transport: None,
+                selected: 0,
+                verified: 0,
+                pending: 0,
+                conflicts: 0,
+                remote_changes_applied: 0,
+            });
+        }
+        if recoverable {
+            return self
+                .run_batch_once(now_unix_ms, SyncFault::None, batch_size, max_in_flight)
+                .await;
+        }
+        self.require_remote_write_authority()?;
+        let pending = usize::try_from(backlog.pending).unwrap_or(usize::MAX);
+        const PUSH_SESSION_TIMEOUT: Duration = Duration::from_secs(10);
+        let prepared =
+            match timeout(PUSH_SESSION_TIMEOUT, self.prepare_push_session(now_unix_ms)).await {
+                Ok(result) => result?,
+                Err(_) => None,
+            };
+        let Some((session, transport)) = prepared else {
+            return Ok(SyncBatchReport {
+                outcome: SyncOutcome::Offline,
+                run_id: None,
+                transport: None,
+                selected: 0,
+                verified: 0,
+                pending,
+                conflicts: 0,
+                remote_changes_applied: 0,
+            });
+        };
+        if session.compatibility.push == DirectionCompatibility::Blocked {
+            self.progress
+                .set_compatibility_state(CompatibilityState::PushBlocked, runtime_now_unix_ms());
+            return Ok(SyncBatchReport {
+                outcome: SyncOutcome::PushBlocked,
+                run_id: None,
+                transport: Some(transport),
+                selected: 0,
+                verified: 0,
+                pending,
+                conflicts: 0,
+                remote_changes_applied: 0,
+            });
+        }
+        let run_id = self
+            .store
+            .begin_push_run(self.transports.expected_remote_identity(), now_unix_ms)
+            .await?;
+        super::batch::execute_push_batch(
+            &self.store,
+            Arc::clone(&self.remote),
+            &mut self.transports,
+            &session,
+            &run_id,
+            transport,
+            now_unix_ms,
+            SyncFault::None,
+            batch_size,
+            max_in_flight,
+            &self.progress,
+            self.verify_effects_by_export,
+        )
+        .await
     }
 
     pub(crate) async fn fetch_verified_snapshot(
@@ -925,81 +1018,42 @@ impl<R: RemoteReplica + 'static> Reconciler<R> {
             .await
     }
 
-    async fn fetch_snapshot_with_export_retry(
+    async fn session_on_transport(
         &mut self,
+        transport: TransportKind,
         now_unix_ms: i64,
-        retry_export: bool,
-    ) -> Result<Option<(RemoteSession, VerifiedSnapshot, TransportKind)>, SyncError> {
-        for _ in 0..2 {
-            let transport = match self.transports.select(now_unix_ms) {
-                Ok(transport) => transport,
-                Err(TransportError::Offline) => return Ok(None),
-                Err(error) => return Err(error.into()),
-            };
-            let mut session = match self.transports.active_session() {
-                Some(active) if active.transport == transport && active.compatibility.is_some() => {
-                    RemoteSession {
-                        session_id: active.session_id.clone(),
-                        remote_identity: active.remote_identity.clone(),
-                        compatibility: active
-                            .compatibility
-                            .clone()
-                            .expect("guarded compatibility report"),
-                    }
+    ) -> Result<Option<RemoteSession>, SyncError> {
+        let mut session = match self.transports.active_session() {
+            Some(active) if active.transport == transport && active.compatibility.is_some() => {
+                RemoteSession {
+                    session_id: active.session_id.clone(),
+                    remote_identity: active.remote_identity.clone(),
+                    compatibility: active
+                        .compatibility
+                        .clone()
+                        .expect("guarded compatibility report"),
                 }
-                _ => match self.remote.initialize(transport).await {
-                    Ok(session) => {
-                        if let Err(error) = self.transports.bind_session_with_compatibility(
-                            transport,
-                            &session.session_id,
-                            &session.remote_identity,
-                            session.compatibility.clone(),
-                            now_unix_ms,
-                        ) {
-                            self.transports.record_failure(
-                                transport,
-                                TransportFailure::Protocol,
-                                now_unix_ms,
-                            );
-                            if matches!(error, TransportError::RemoteIdentityMismatch { .. }) {
-                                continue;
-                            }
-                            return Err(error.into());
-                        }
-                        session
-                    }
-                    Err(error) if error.is_compatibility() => {
-                        self.progress.set_compatibility_state(
-                            CompatibilityState::PushBlocked,
-                            runtime_now_unix_ms(),
-                        );
-                        return Err(SyncError::CompatibilityBlocked {
-                            direction: CompatibilityDirection::Both,
-                            state: CompatibilityState::PushBlocked,
-                            reason: error.to_string(),
-                        });
-                    }
-                    Err(error) => {
+            }
+            _ => match self.remote.initialize(transport).await {
+                Ok(session) => {
+                    if let Err(error) = self.transports.bind_session_with_compatibility(
+                        transport,
+                        &session.session_id,
+                        &session.remote_identity,
+                        session.compatibility.clone(),
+                        now_unix_ms,
+                    ) {
                         self.transports.record_failure(
                             transport,
-                            error.failure().clone(),
+                            TransportFailure::Protocol,
                             now_unix_ms,
                         );
-                        continue;
+                        if matches!(error, TransportError::RemoteIdentityMismatch { .. }) {
+                            return Ok(None);
+                        }
+                        return Err(error.into());
                     }
-                },
-            };
-            match self.remote.refresh_compatibility(&session).await {
-                Ok(compatibility) => {
-                    session.compatibility = compatibility.clone();
-                    self.transports
-                        .update_active_compatibility(transport, compatibility)?;
-                    self.recheck_split_brain(transport, now_unix_ms).await?;
-                    self.progress.observe_compatibility(
-                        &session.compatibility,
-                        session.compatibility.state,
-                        runtime_now_unix_ms(),
-                    );
+                    session
                 }
                 Err(error) if error.is_compatibility() => {
                     self.progress.set_compatibility_state(
@@ -1015,9 +1069,73 @@ impl<R: RemoteReplica + 'static> Reconciler<R> {
                 Err(error) => {
                     self.transports
                         .record_failure(transport, error.failure().clone(), now_unix_ms);
-                    continue;
+                    return Ok(None);
                 }
+            },
+        };
+        match self.remote.refresh_compatibility(&session).await {
+            Ok(compatibility) => {
+                session.compatibility = compatibility.clone();
+                self.transports
+                    .update_active_compatibility(transport, compatibility)?;
+                self.recheck_split_brain(transport, now_unix_ms).await?;
+                self.progress.observe_compatibility(
+                    &session.compatibility,
+                    session.compatibility.state,
+                    runtime_now_unix_ms(),
+                );
             }
+            Err(error) if error.is_compatibility() => {
+                self.progress.set_compatibility_state(
+                    CompatibilityState::PushBlocked,
+                    runtime_now_unix_ms(),
+                );
+                return Err(SyncError::CompatibilityBlocked {
+                    direction: CompatibilityDirection::Both,
+                    state: CompatibilityState::PushBlocked,
+                    reason: error.to_string(),
+                });
+            }
+            Err(error) => {
+                self.transports
+                    .record_failure(transport, error.failure().clone(), now_unix_ms);
+                return Ok(None);
+            }
+        }
+        Ok(Some(session))
+    }
+
+    async fn prepare_push_session(
+        &mut self,
+        now_unix_ms: i64,
+    ) -> Result<Option<(RemoteSession, TransportKind)>, SyncError> {
+        for _ in 0..2 {
+            let transport = match self.transports.select(now_unix_ms) {
+                Ok(transport) => transport,
+                Err(TransportError::Offline) => return Ok(None),
+                Err(error) => return Err(error.into()),
+            };
+            if let Some(session) = self.session_on_transport(transport, now_unix_ms).await? {
+                return Ok(Some((session, transport)));
+            }
+        }
+        Ok(None)
+    }
+
+    async fn fetch_snapshot_with_export_retry(
+        &mut self,
+        now_unix_ms: i64,
+        retry_export: bool,
+    ) -> Result<Option<(RemoteSession, VerifiedSnapshot, TransportKind)>, SyncError> {
+        for _ in 0..2 {
+            let transport = match self.transports.select(now_unix_ms) {
+                Ok(transport) => transport,
+                Err(TransportError::Offline) => return Ok(None),
+                Err(error) => return Err(error.into()),
+            };
+            let Some(mut session) = self.session_on_transport(transport, now_unix_ms).await? else {
+                continue;
+            };
             match self.remote.export(&session, now_unix_ms).await {
                 Ok(snapshot)
                     if snapshot.remote_identity == self.transports.expected_remote_identity() =>

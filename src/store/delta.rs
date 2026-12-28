@@ -17,7 +17,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::import::{deterministic_edge_id, parse_timestamp_millis};
 use super::schema;
+use super::sync::{
+    active_conflict_sync, persist_conflict, read_base, read_local_candidate, upsert_sync_base,
+};
 use super::{canonicalize_json, search, sha256_hex, Store, StoreError};
+use crate::sync::merge::{three_way_merge, Candidate, MergeAction, RemoteCandidate};
 
 /// Metadata keys owned by the ostore lane.
 pub const CURSOR_KEY: &str = "ostore_cursor";
@@ -92,6 +96,8 @@ pub struct DeltaOutcome {
     pub deleted: u64,
     pub unresolved: u64,
     pub labels: u64,
+    /// Remote records kept out of a locally pending or conflicted lane.
+    pub deferred: u64,
 }
 
 impl DeltaOutcome {
@@ -131,7 +137,7 @@ impl Store {
             let transaction =
                 connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
             super::require_current_process(&transaction, inner.process_generation)?;
-            let outcome = apply_batch(&transaction, &remote_identity, &batch)?;
+            let outcome = apply_batch(&transaction, &remote_identity, &batch, now_unix_ms())?;
             if !batch.cursor.is_empty() {
                 schema::set_metadata_text(&transaction, CURSOR_KEY, &batch.cursor)?;
                 schema::set_metadata_text(
@@ -220,19 +226,100 @@ impl Store {
     }
 }
 
+enum DeltaGuardAction {
+    Apply,
+    Skip,
+}
+
+fn edge_has_pending_outbox(
+    transaction: &Transaction<'_>,
+    edge_id: &str,
+) -> Result<bool, StoreError> {
+    Ok(transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM outbox
+         WHERE edge_id = ?1 AND state IN ('pending', 'claimed'))",
+        [edge_id],
+        |row| row.get::<_, i64>(0),
+    )? != 0)
+}
+
+fn edge_is_blocked(transaction: &Transaction<'_>, edge_id: &str) -> Result<bool, StoreError> {
+    Ok(active_conflict_sync(transaction, edge_id)?.is_some()
+        || edge_has_pending_outbox(transaction, edge_id)?)
+}
+
+/// Keeps a locally accepted, not-yet-replayed mutation authoritative until the
+/// outbox settles it. A concurrent remote change is preserved as a conflict
+/// instead of silently overwriting the local write.
+fn guard_remote_change(
+    transaction: &Transaction<'_>,
+    edge_id: &str,
+    remote: &Candidate,
+    snapshot_id: &str,
+    now_unix_ms: i64,
+) -> Result<DeltaGuardAction, StoreError> {
+    if active_conflict_sync(transaction, edge_id)?.is_some() {
+        return Ok(DeltaGuardAction::Skip);
+    }
+    if !edge_has_pending_outbox(transaction, edge_id)? {
+        return Ok(DeltaGuardAction::Apply);
+    }
+    let local = read_local_candidate(transaction, edge_id)?;
+    if local == *remote {
+        return Ok(DeltaGuardAction::Skip);
+    }
+    let base = read_base(transaction, edge_id)?;
+    let remote_known = RemoteCandidate::Known(remote.clone());
+    match three_way_merge(&base, &local, &remote_known) {
+        MergeAction::Conflict => {
+            persist_conflict(
+                transaction,
+                edge_id,
+                &base,
+                &local,
+                &remote_known,
+                snapshot_id,
+                now_unix_ms,
+            )?;
+            Ok(DeltaGuardAction::Skip)
+        }
+        MergeAction::PushLocal | MergeAction::Coalesce | MergeAction::Hold => {
+            Ok(DeltaGuardAction::Skip)
+        }
+        MergeAction::ApplyRemote => Ok(DeltaGuardAction::Apply),
+    }
+}
+
 fn apply_batch(
     transaction: &Transaction<'_>,
     remote_identity: &str,
     batch: &DeltaBatch,
+    now_unix_ms: i64,
 ) -> Result<DeltaOutcome, StoreError> {
     let generation = schema::metadata_i64(transaction, "store_generation")? + 1;
+    let snapshot_id = if batch.cursor.is_empty() {
+        "ostore-delta"
+    } else {
+        batch.cursor.as_str()
+    };
     let mut outcome = DeltaOutcome {
         generation: u64::try_from(generation).unwrap_or_default(),
         ..DeltaOutcome::default()
     };
 
     for object in &batch.objects {
+        let edge_id =
+            deterministic_edge_id(remote_identity, &object.object_type, &object.remote_id);
+        let remote = Candidate::present(object.value.clone());
+        if matches!(
+            guard_remote_change(transaction, &edge_id, &remote, snapshot_id, now_unix_ms)?,
+            DeltaGuardAction::Skip
+        ) {
+            outcome.deferred += 1;
+            continue;
+        }
         let state = upsert_object(transaction, remote_identity, object, generation)?;
+        upsert_sync_base(transaction, &edge_id, &remote, snapshot_id, generation)?;
         match state {
             ObjectState::Inserted => outcome.inserted += 1,
             ObjectState::Updated(labels) => {
@@ -244,6 +331,24 @@ fn apply_batch(
     }
 
     for relationship in &batch.relationships {
+        let from = resolve_endpoint(
+            transaction,
+            remote_identity,
+            &relationship.from.0,
+            &relationship.from.1,
+        )?;
+        let to = resolve_endpoint(
+            transaction,
+            remote_identity,
+            &relationship.to.0,
+            &relationship.to.1,
+        )?;
+        if let (Some(from), Some(to)) = (&from, &to) {
+            if edge_is_blocked(transaction, from)? || edge_is_blocked(transaction, to)? {
+                outcome.deferred += 1;
+                continue;
+            }
+        }
         match upsert_relationship(transaction, remote_identity, relationship, generation)? {
             Some(_) => outcome.relationships += 1,
             None => outcome.unresolved += 1,
@@ -251,6 +356,37 @@ fn apply_batch(
     }
 
     for deletion in &batch.deletions {
+        let Some(edge_id) = resolve_endpoint(
+            transaction,
+            remote_identity,
+            &deletion.object_type,
+            &deletion.remote_id,
+        )?
+        else {
+            continue;
+        };
+        let digest: Option<String> = transaction
+            .query_row(
+                "SELECT canonical_digest FROM canonical_objects WHERE edge_id = ?1",
+                [&edge_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(digest) = digest else {
+            continue;
+        };
+        let prior_digest = read_base(transaction, &edge_id)?
+            .digest()
+            .map(str::to_owned)
+            .unwrap_or_else(|| digest.clone());
+        let remote = Candidate::deleted(&prior_digest);
+        if matches!(
+            guard_remote_change(transaction, &edge_id, &remote, snapshot_id, now_unix_ms)?,
+            DeltaGuardAction::Skip
+        ) {
+            outcome.deferred += 1;
+            continue;
+        }
         if tombstone(
             transaction,
             remote_identity,
@@ -260,6 +396,13 @@ fn apply_batch(
         )? {
             outcome.deleted += 1;
         }
+        upsert_sync_base(
+            transaction,
+            &edge_id,
+            &Candidate::deleted(&digest),
+            snapshot_id,
+            generation,
+        )?;
     }
 
     if outcome.changed() {
@@ -695,7 +838,7 @@ pub fn batch_from_entries(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::{ImportLimits, ImportMode, PublicationFault};
+    use crate::store::{ImportLimits, ImportMode, MutationFault, PublicationFault};
     use serde_json::json;
     use tempfile::TempDir;
 
@@ -913,6 +1056,78 @@ mod tests {
             store.ostore_cursor().await.unwrap().cursor.as_deref(),
             Some("20261205-120000")
         );
+    }
+
+    #[tokio::test]
+    async fn pending_local_write_is_not_overwritten_and_preserves_conflict() {
+        use crate::store::{DomainMutationRequest, MutationEffect, ObjectWrite, OperationState};
+        let (_temp, store) = store().await;
+        seed(&store, memory("m1", "remote base", &["alpha"])).await;
+        let edge_id = deterministic_edge_id(IDENTITY, "Memory", "m1");
+        let now = now_unix_ms();
+        store
+            .apply_domain_mutation(
+                DomainMutationRequest {
+                    receipt_id: "receipt-local-pending".to_string(),
+                    operation_id: "operation-local-pending".to_string(),
+                    operation: "memory_update".to_string(),
+                    operation_key: "receipt-local-pending".to_string(),
+                    principal_id: "local".to_string(),
+                    space_id: "default".to_string(),
+                    subject_edge_id: edge_id.clone(),
+                    input: json!({"memory_id":"m1","content":"local pending"}),
+                    result: json!({"memory_id":"m1","status":"completed"}),
+                    state: OperationState::Completed,
+                    effects: vec![MutationEffect::PutObject(ObjectWrite {
+                        edge_id: edge_id.clone(),
+                        object_type: "Memory".to_string(),
+                        canonical: json!({
+                            "id":"m1","type":"Memory","space_id":"default",
+                            "title":"title m1","content":"local pending",
+                            "labels":["alpha"],"recorded_at":"2026-12-05T10:00:00Z"
+                        }),
+                        labels: vec!["alpha".to_string()],
+                        recorded_at_unix_ms: Some(now),
+                        event_start: None,
+                    })],
+                    now_unix_ms: now,
+                },
+                MutationFault::None,
+            )
+            .await
+            .unwrap();
+
+        let outcome = store
+            .apply_delta(
+                IDENTITY,
+                batch_from_entries(
+                    "20261205-130000",
+                    "ostore:20261205-130000",
+                    vec![
+                        object(memory("m1", "remote update", &["alpha"])),
+                        object(memory("m2", "unrelated remote", &[])),
+                    ],
+                    vec![],
+                    vec![],
+                ),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(outcome.deferred, 1);
+        assert_eq!(outcome.updated, 0);
+        assert_eq!(outcome.inserted, 1);
+        let local = row(&store, "m1").await.unwrap();
+        assert!(local.0.contains("local pending"));
+        assert!(!local.0.contains("remote update"));
+        let conflict = store
+            .active_conflict(&edge_id)
+            .await
+            .unwrap()
+            .expect("pending write conflict");
+        assert_eq!(conflict.state, "open");
+        let remote = row(&store, "m2").await.unwrap();
+        assert!(remote.0.contains("unrelated remote"));
     }
 
     #[tokio::test]

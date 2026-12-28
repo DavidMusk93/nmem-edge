@@ -4,8 +4,12 @@
 
 The configured `nmem-edge` gateway advertises the complete 74-tool nmem
 `0.10.137` MCP contract and forwards reads and writes to the owner.
-Only an unavailable owner activates the complete SQLite query backup.
-Standalone and audited local-owner modes retain the local tool engine.
+An unavailable owner activates the complete SQLite query backup and, for
+locally supported mutations, a durable local transaction plus outbox so agents
+can keep writing during an owner outage. Owner recovery replays queued effects
+through the owner MCP with acknowledgement and checkpoint, while the ostore
+delta lane remains the steady-state remote-to-edge freshness path.
+Standalone and audited local-owner modes retain the full local tool engine.
 
 The local engine and synchronization replay contract remain the supported
 63-tool subset of `0.10.116`. New owner-only tools, including the `artifact_*`
@@ -13,7 +17,9 @@ API and `read_skill_file`, require a reachable owner and have no local backup.
 Removed APIs such as `library_add`, `query_sources` and `read_source_content`
 are no longer advertised in gateway mode. The gateway preserves and validates
 `memory_update.expected_revision`, `memory_delete.expected_memory_id(s)` and
-`report_skill_outcome.request_id` before forwarding them.
+`report_skill_outcome.request_id` before forwarding them; these owner-only
+guards also require the owner during an outage instead of being silently
+dropped by a local write.
 
 The local adaptation covers these current owner changes:
 
@@ -36,9 +42,15 @@ remote Trae. It does not use a wildcard bind. Existing host and container
 clients therefore keep their endpoints. With an owner configured and
 `production_owner=false`, ordinary reads and writes execute on that owner.
 Queries fall back to a complete, owner-bound replica on transport or server
-failure. Authentication, authorization, schema and domain errors remain errors.
-Writes require the owner; a dispatched write with an unknown outcome is never
-replayed on another transport or accepted into a local queue.
+failure. The same owner-unavailable condition lets locally supported mutations
+commit in the local transaction and durable outbox; they return
+`execution_source=local`, `fallback_mode=owner_unavailable` and a `queued`
+remote convergence clock. Authentication, authorization, schema and domain
+errors remain errors, owner-only tools have no local backup, and a dispatched
+write with an unknown outcome is never replayed locally or on another transport.
+A separate outbox worker replays queued effects after owner recovery using
+remote MCP acknowledgement and checkpoint without downloading a full export;
+an ambiguous exact effect still requires snapshot verification.
 Direct calls check the requested tool's compatibility, so a removed unrelated
 tool does not block it. Each negotiated owner session checks all current tools,
 including owner-only reads and mutations, before dispatch. New optional
@@ -82,8 +94,9 @@ Python gateway owns `14242`) is still supported for an audited cutover:
 `production_owner` pins the edge to `14242`, and the owner-authorized spool path
 (`authorize-activation`) remains available. The gateway/cache role needs no
 takeover attestation. `NMEM_EDGE_REMOTE_WRITES_ENABLED` permits direct owner
-writes in gateway mode; it does not start an outbox replayer. Previously accepted
-local receipts, intents and conflicts remain preserved for operator recovery.
+writes and enables durable local write fallback with outbox replay in gateway
+mode; without it gateway writes are disabled. Previously accepted local receipts,
+intents and conflicts remain preserved for operator recovery.
 
 ### Space metadata is cached, not exported
 
@@ -117,6 +130,7 @@ MCP client -> authenticated session -> pinned schema + Space guard -> owner MCP
 owner write -> durable target -> scoped owner read -> fenced cache + search update
 record window / Timeline -> durable ids + cursor -> targeted reads
 object store deltas -> record apply + tombstones -> cursor (freshness, no owner read)
+owner unavailable -> local mutation + durable outbox -> owner recovery replay
 daily attempt cap -> independent full fallback -> durable full backup clock
 ```
 
@@ -159,13 +173,15 @@ GET /debug/sync/ui      local operator dashboard
 GET /debug/operations/{operation_id}  scoped two-clock mutation status
 ```
 
-A successful mutation response means the canonical change, projections,
-operation evidence, and outbox intent committed in one transaction.
-Synchronization network I/O never occurs inside that transaction. MCP
-`_meta.nmem-edge.mutation` names the committed local generation and timestamp
-separately from remote convergence evidence. Remote state is one of `queued`,
-`attempting`, `observed`, `verified`, `conflicted`, or `stalled`; only a second
-independent verification snapshot produces `verified`.
+In local-authoritative and gateway outage fallback paths, a successful mutation
+response means the canonical change, projections, operation evidence, and
+outbox intent committed in one transaction. Synchronization network I/O never
+occurs inside that transaction. MCP `_meta.nmem-edge.mutation` names the
+committed local generation and timestamp separately from remote convergence
+evidence. Remote state is one of `queued`, `attempting`, `observed`, `verified`,
+`conflicted`, or `stalled`; acknowledgement plus checkpoint produces `observed`
+unless export verification was explicitly enabled, while snapshot or second
+independent observation proves `verified`.
 
 MCP initialize and tool results also carry
 `_meta.nmem-edge.capability_passport`. The same bounded projection appears in
@@ -310,7 +326,7 @@ Examples in this document use documentation ranges only:
 | `NMEM_EDGE_PROVIDER_CREDENTIAL_FILE`     | unset                | Owner-only provider credential file                                                                                                                                           |
 | `NMEM_EDGE_PROVIDER_ALLOWED_HOSTS`       | unset                | Comma-separated provider host allowlist                                                                                                                                       |
 | `NMEM_EDGE_PRODUCTION_OWNER`             | `false`              | Authorizes only the audited production endpoint                                                                                                                               |
-| `NMEM_EDGE_REMOTE_WRITES_ENABLED`        | `false`              | Separate remote-write authority switch                                                                                                                                        |
+| `NMEM_EDGE_REMOTE_WRITES_ENABLED`        | `false`              | Remote-write authority switch; enables direct owner writes and gateway local-write fallback with outbox replay                                                                  |
 | `NMEM_EDGE_REMOTE_IDENTITY`              | unset                | Expected logical remote identity                                                                                                                                              |
 | `NMEM_EDGE_REMOTE_TAILSCALE_URL`         | unset                | Tailscale MCP endpoint; HTTPS or a `100.64.0.0/10` HTTP address                                                                                                               |
 | `NMEM_EDGE_REMOTE_CLOUDFLARE_URL`        | unset                | Cloudflare Tunnel HTTPS MCP endpoint                                                                                                                                          |
@@ -441,10 +457,11 @@ reports `healthy` after a response, `down` after unavailability or timeout, and
 prove connectivity. An unobserved path or an observation older than five minutes
 reports `unknown`. Status reads never dial the owner or mark an untested path
 healthy. Background backup refresh retains its separate status in `/debug/sync`.
-Gateway readiness reports synchronization `enabled=false` and
-`lag_generations=null`; legacy convergence generations do not measure gateway
-cache freshness. The `nmem_edge_remote_convergence_applicable` metric is zero
-and the store synchronization lag gauge has no sample in that mode.
+Gateway readiness reports synchronization `enabled=true` when the outbox worker
+is attached and `lag_generations=null`; legacy convergence generations do not
+measure ostore delta freshness. The `nmem_edge_remote_convergence_applicable`
+metric is zero and the store synchronization lag gauge has no sample in that
+mode.
 
 Outside gateway mode, both transports report `disabled` while remote writes are
 disabled. Once the worker is authorized they independently report `healthy`,

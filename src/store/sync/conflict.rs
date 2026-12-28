@@ -70,7 +70,7 @@ pub(super) fn mark_sync_conflict_sync(
     Ok(record)
 }
 
-pub(super) fn persist_conflict(
+pub(in crate::store) fn persist_conflict(
     transaction: &Transaction<'_>,
     edge_id: &str,
     base: &Candidate,
@@ -138,7 +138,7 @@ pub(super) fn persist_conflict_candidate(
     Ok(())
 }
 
-pub(super) fn active_conflict_sync(
+pub(in crate::store) fn active_conflict_sync(
     connection: &Connection,
     edge_id: &str,
 ) -> Result<Option<ConflictRecord>, StoreError> {

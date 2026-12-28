@@ -24,8 +24,10 @@ mod plan;
 
 use attempt::*;
 use conflict::*;
+pub(super) use conflict::{active_conflict_sync, persist_conflict};
 pub(super) use plan::apply_remote_candidate;
 use plan::*;
+pub(super) use plan::{begin_push_run_sync, read_base, read_local_candidate, upsert_sync_base};
 
 impl Store {
     pub(crate) async fn rewrite_remote_payload(
@@ -59,6 +61,16 @@ impl Store {
             .rewrite_remote_payload(remote_identity, arguments.clone())
             .await?;
         Ok(reference_fields(arguments, references))
+    }
+
+    pub(crate) async fn begin_push_run(
+        &self,
+        remote_identity: &str,
+        now_unix_ms: i64,
+    ) -> Result<String, StoreError> {
+        let remote_identity = remote_identity.to_string();
+        self.run_blocking(move |inner| begin_push_run_sync(&inner, &remote_identity, now_unix_ms))
+            .await
     }
 
     pub(crate) async fn begin_sync_run(

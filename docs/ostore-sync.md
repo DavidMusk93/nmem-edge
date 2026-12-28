@@ -47,6 +47,11 @@ on both sides.
   removing its tombstone.
 * the cursor is written **in the same transaction**, so a crash replays at most one
   pack, and replay is idempotent.
+* an edge with a pending or claimed outbox mutation is three-way merged against
+  `sync_bases` before a remote update or tombstone may touch it. Divergent local
+  content is retained and recorded as a durable conflict; remote-only changes to
+  unrelated records still apply. Applied records advance `sync_bases` to the
+  owner snapshot, and deferred records are counted in `DeltaOutcome.deferred`.
 
 This is deliberately not the archive importer: that path is `INSERT OR IGNORE`, correct
 for whole snapshots and silently wrong for deltas.
