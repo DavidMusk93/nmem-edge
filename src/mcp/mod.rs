@@ -306,10 +306,15 @@ impl McpService {
             Store::open_with_verification(&config.state_root, verification)?
         };
         if verification == crate::store::StartupVerification::Deferred {
-            let verify = store.clone();
+            // The background task must not keep the process lock alive after
+            // the service (or a test's temporary instance) is dropped.
+            let verify = store.downgrade();
             tokio::spawn(async move {
                 // Let the listeners bind and the lane settle first.
                 tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                let Some(verify) = verify.upgrade() else {
+                    return;
+                };
                 match verify.verify_integrity().await {
                     Ok(()) => eprintln!("nmem-edge background integrity verification passed"),
                     Err(error) => eprintln!(
