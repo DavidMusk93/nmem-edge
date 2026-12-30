@@ -91,7 +91,8 @@ fn collect_sync_artifacts_sync(
                SELECT 1 FROM outbox
                WHERE outbox.outbox_id = attempt.outbox_id
                  AND outbox.state IN ('pending', 'claimed')
-           );",
+           );
+         CREATE UNIQUE INDEX prune_attempts_id_idx ON prune_attempts(attempt_id);",
     )?;
     report.sync_transitions += as_u64(transaction.execute(
         "DELETE FROM sync_transitions WHERE attempt_id IN (SELECT attempt_id FROM prune_attempts)",
@@ -120,7 +121,8 @@ fn collect_sync_artifacts_sync(
                SELECT 1 FROM conflicts AS conflict
                WHERE conflict.snapshot_id = run.snapshot_id
                  AND conflict.state IN ('open', 'resolution_pending')
-           );",
+           );
+         CREATE UNIQUE INDEX prune_runs_id_idx ON prune_runs(run_id);",
     )?;
     report.sync_decisions += as_u64(transaction.execute(
         "DELETE FROM sync_decisions WHERE run_id IN (SELECT run_id FROM prune_runs)",
@@ -161,7 +163,15 @@ fn collect_sync_artifacts_sync(
            AND NOT EXISTS(
                SELECT 1 FROM import_snapshots AS imported
                WHERE imported.snapshot_id = snapshot.snapshot_id
-           );",
+           )
+           AND NOT EXISTS(
+               SELECT 1 FROM conflict_resolution_receipts AS receipt
+               WHERE receipt.remote_identity = snapshot.remote_identity
+                 AND receipt.snapshot_id = snapshot.snapshot_id
+                 AND receipt.snapshot_digest = snapshot.snapshot_digest
+           );
+         CREATE UNIQUE INDEX prune_snapshots_id_idx
+             ON prune_snapshots(remote_identity, snapshot_id);",
     )?;
     report.remote_snapshot_objects += as_u64(transaction.execute(
         "DELETE FROM remote_snapshot_objects
@@ -266,6 +276,7 @@ mod tests {
                 ("snap-attempt", old),
                 ("snap-conflict", old),
                 ("snap-import", old),
+                ("snap-receipt", old),
                 ("snap-planned", old),
                 ("snap-recent", recent),
             ] {
@@ -325,6 +336,23 @@ mod tests {
             )
             .unwrap();
             conn.execute(
+                "INSERT INTO conflict_resolution_receipts(
+                    receipt_id, preview_id, conflict_id, conflict_generation,
+                    base_digest, selected_side, proposed_result_digest,
+                    remote_identity, snapshot_id, snapshot_digest, outcome,
+                    result_conflict_id, result_conflict_generation,
+                    receipt_digest, applied_at_unix_ms
+                 ) VALUES('receipt-1', 'preview-1', 'conflict-open', 1, NULL, 'local',
+                          ?1, 'owner', 'snap-receipt', ?2, 'resolved', NULL, NULL, ?3, ?4)",
+                params![
+                    format!("{:0<64}", "proposed"),
+                    format!("{:0<64}", "snap-receipt"),
+                    format!("{:0<64}", "receipt"),
+                    old
+                ],
+            )
+            .unwrap();
+            conn.execute(
                 "INSERT INTO import_snapshots(
                     snapshot_digest, remote_identity, snapshot_id, checkpoint,
                     complete, manifest_json, entry_manifest_json,
@@ -361,6 +389,7 @@ mod tests {
                 "snap-attempt",
                 "snap-conflict",
                 "snap-import",
+                "snap-receipt",
                 "snap-recent"
             ]
         );
