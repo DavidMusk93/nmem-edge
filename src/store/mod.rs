@@ -32,8 +32,8 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Weak};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex as StdMutex, Weak};
+use std::time::{Duration, Instant, SystemTime};
 
 pub use enrichment::MemoryClassification;
 pub(crate) use enrichment::MemoryClassificationJob;
@@ -65,6 +65,10 @@ const DATABASE_NAME: &str = "store.sqlite3";
 const LOCK_NAME: &str = "store.lock";
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const BLOCKING_LIMIT: usize = 4;
+/// Status/passport snapshots may be reused for this long even without writes.
+const RUNTIME_METRICS_CACHE_TTL: Duration = Duration::from_secs(5);
+/// Do not retry a failed metrics refresh on every status request.
+const RUNTIME_METRICS_FAILURE_TTL: Duration = Duration::from_secs(1);
 
 /// When a freshly opened store proves its own integrity.
 ///
@@ -125,6 +129,8 @@ pub enum StoreError {
     ObjectNotFound(String),
     #[error("invalid store query: {0}")]
     InvalidQuery(String),
+    #[error("store status unavailable: {0}")]
+    StatusUnavailable(String),
     #[error("initial bootstrap is forbidden after admission")]
     AlreadyAdmitted,
     #[error("invalid import archive: {0}")]
@@ -281,6 +287,46 @@ struct StoreInner {
     integrity_verified: AtomicBool,
     /// Serialises writers inside this process; SQLite allows only one anyway.
     write_gate: tokio::sync::Mutex<()>,
+    runtime_metrics_cache: Arc<RuntimeMetricsCache>,
+}
+
+struct RuntimeMetricsCache {
+    state: StdMutex<RuntimeMetricsCacheState>,
+    changed: watch::Sender<u64>,
+}
+
+#[derive(Default)]
+struct RuntimeMetricsCacheState {
+    entry: Option<RuntimeMetricsEntry>,
+    failure: Option<RuntimeMetricsFailure>,
+    in_flight: bool,
+    revision: u64,
+}
+
+struct RuntimeMetricsEntry {
+    local_work: u64,
+    fingerprint: RuntimeMetricsFingerprint,
+    captured_at: Instant,
+    metrics: StoreMetrics,
+}
+
+struct RuntimeMetricsFailure {
+    local_work: u64,
+    fingerprint: RuntimeMetricsFingerprint,
+    failed_at: Instant,
+    message: String,
+}
+
+/// Cheap change detector for resources written outside this process (tests,
+/// operator tools, a future second writer): SQLite updates the WAL mtime/size
+/// on every commit, so a matching fingerprint and work generation means the
+/// cached snapshot still describes the current files.
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct RuntimeMetricsFingerprint {
+    database_len: u64,
+    database_mtime: Option<SystemTime>,
+    wal_len: u64,
+    wal_mtime: Option<SystemTime>,
 }
 
 #[derive(Clone)]
@@ -393,6 +439,7 @@ impl Store {
         transaction.commit()?;
         sync_sqlite_sidecar_modes(&database_path)?;
         let (local_work_tx, _) = watch::channel(0);
+        let (metrics_changed, _) = watch::channel(0);
         Ok(Self {
             inner: Arc::new(StoreInner {
                 root: root.to_path_buf(),
@@ -406,6 +453,10 @@ impl Store {
                 phase_metrics: StorePhaseMetrics::default(),
                 integrity_verified: AtomicBool::new(true),
                 write_gate: tokio::sync::Mutex::new(()),
+                runtime_metrics_cache: Arc::new(RuntimeMetricsCache {
+                    state: StdMutex::new(RuntimeMetricsCacheState::default()),
+                    changed: metrics_changed,
+                }),
             }),
         })
     }
@@ -1111,6 +1162,143 @@ impl Store {
         .await
     }
 
+    /// Cached/single-flight view of `runtime_metrics` for status and passports.
+    ///
+    /// Status endpoints and every tool call attach a capability passport. The
+    /// full snapshot used to run under a 1s timeout; cancelling the future left
+    /// its blocking SQLite scan running (the runtime cannot cancel
+    /// `spawn_blocking`), so under slow storage requests accumulated scans until
+    /// the 4-slot blocking pool was saturated and every writer queued behind it
+    /// (2026-12-30 on d2). Now at most one refresh runs at a time, its result is
+    /// cached, and a timed-out caller simply returns while the shared refresh
+    /// finishes and populates the cache.
+    pub(crate) async fn runtime_metrics_cached(
+        &self,
+        now_unix_ms: i64,
+        expected_remote_identity: Option<&str>,
+    ) -> Result<StoreMetrics, StoreError> {
+        let cache = Arc::clone(&self.inner.runtime_metrics_cache);
+        let mut changed = cache.changed.subscribe();
+        loop {
+            let local_work = *self.inner.local_work_tx.borrow();
+            let fingerprint = self.runtime_metrics_fingerprint();
+            let (stale, start) = {
+                let mut state = cache
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let matching = state.entry.as_ref().filter(|entry| {
+                    entry.local_work == local_work && entry.fingerprint == fingerprint
+                });
+                if let Some(entry) = matching {
+                    if entry.captured_at.elapsed() < RUNTIME_METRICS_CACHE_TTL {
+                        return Ok(entry.metrics);
+                    }
+                }
+                if let Some(failure) = state.failure.as_ref().filter(|failure| {
+                    failure.local_work == local_work
+                        && failure.fingerprint == fingerprint
+                        && failure.failed_at.elapsed() < RUNTIME_METRICS_FAILURE_TTL
+                }) {
+                    return Err(StoreError::StatusUnavailable(failure.message.clone()));
+                }
+                let stale = matching.map(|entry| entry.metrics);
+                let start = !state.in_flight;
+                if start {
+                    state.in_flight = true;
+                }
+                (stale, start)
+            };
+            if start {
+                self.spawn_runtime_metrics_refresh(
+                    Arc::clone(&cache),
+                    local_work,
+                    fingerprint,
+                    now_unix_ms,
+                    expected_remote_identity,
+                );
+            }
+            if let Some(stale) = stale {
+                return Ok(stale);
+            }
+            if changed.changed().await.is_err() {
+                return Err(StoreError::StatusUnavailable(
+                    "metrics cache channel closed".to_string(),
+                ));
+            }
+        }
+    }
+
+    fn runtime_metrics_fingerprint(&self) -> RuntimeMetricsFingerprint {
+        fn file_state(path: &Path) -> (u64, Option<SystemTime>) {
+            fs::metadata(path)
+                .map(|metadata| (metadata.len(), metadata.modified().ok()))
+                .unwrap_or((0, None))
+        }
+        let mut wal = self.inner.database_path.as_os_str().to_os_string();
+        wal.push("-wal");
+        let (database_len, database_mtime) = file_state(&self.inner.database_path);
+        let (wal_len, wal_mtime) = file_state(Path::new(&wal));
+        RuntimeMetricsFingerprint {
+            database_len,
+            database_mtime,
+            wal_len,
+            wal_mtime,
+        }
+    }
+
+    fn spawn_runtime_metrics_refresh(
+        &self,
+        cache: Arc<RuntimeMetricsCache>,
+        local_work: u64,
+        fingerprint: RuntimeMetricsFingerprint,
+        now_unix_ms: i64,
+        expected_remote_identity: Option<&str>,
+    ) {
+        let weak = self.downgrade();
+        let identity = expected_remote_identity.map(str::to_owned);
+        tokio::spawn(async move {
+            let result = match weak.upgrade() {
+                Some(store) => {
+                    store
+                        .runtime_metrics(now_unix_ms, identity.as_deref())
+                        .await
+                }
+                None => Err(StoreError::StatusUnavailable(
+                    "store dropped before metrics refresh".to_string(),
+                )),
+            };
+            let mut state = cache
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.in_flight = false;
+            state.revision = state.revision.wrapping_add(1);
+            let revision = state.revision;
+            match result {
+                Ok(metrics) => {
+                    state.entry = Some(RuntimeMetricsEntry {
+                        local_work,
+                        fingerprint,
+                        captured_at: Instant::now(),
+                        metrics,
+                    });
+                    state.failure = None;
+                }
+                Err(error) => {
+                    state.failure = Some(RuntimeMetricsFailure {
+                        local_work,
+                        fingerprint,
+                        failed_at: Instant::now(),
+                        message: error.to_string(),
+                    });
+                }
+            }
+            drop(state);
+            let _ = cache.changed.send(revision);
+        });
+    }
+
     pub(crate) fn phase_metrics(&self) -> &StorePhaseMetrics {
         &self.inner.phase_metrics
     }
@@ -1196,7 +1384,32 @@ impl Store {
                 waited.elapsed()
             );
         }
-        self.run_blocking(operation).await
+        // `write_gate` already serialises writers to one operation. Do not queue
+        // behind the shared blocking semaphore: slow read/status scans occupying
+        // all four permits used to hold the write gate hostage for minutes.
+        let inner = Arc::clone(&self.inner);
+        let execution_started = Instant::now();
+        let result = tokio::task::spawn_blocking(move || {
+            let result = operation(Arc::clone(&inner));
+            if let Err(error) = &result {
+                if is_integrity_failure(error)
+                    && inner.integrity_verified.swap(false, Ordering::Relaxed)
+                {
+                    eprintln!(
+                        "nmem-edge store integrity marked unverified after error: {}",
+                        error
+                    );
+                }
+            }
+            result
+        })
+        .await;
+        self.inner.phase_metrics.observe(
+            StorePhase::BlockingExecution,
+            matches!(&result, Ok(Ok(_))),
+            execution_started.elapsed(),
+        );
+        result?
     }
 
     /// Runs one store operation on a blocking thread.

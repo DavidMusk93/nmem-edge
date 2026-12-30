@@ -626,7 +626,7 @@ pub(super) async fn service_snapshot(state: &AppState) -> ServiceSnapshot {
     let store = match &state.store {
         Some(store) => match timeout(
             STATUS_STORE_TIMEOUT,
-            store.runtime_metrics(now_unix_ms(), state.config.remote_identity.as_deref()),
+            store.runtime_metrics_cached(now_unix_ms(), state.config.remote_identity.as_deref()),
         )
         .await
         {
