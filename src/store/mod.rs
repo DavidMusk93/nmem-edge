@@ -8,6 +8,7 @@ mod mutation;
 mod mutation_status;
 mod operator;
 mod query;
+mod retention;
 pub use cache::CacheCheckpoint;
 pub use cache_incremental::{
     CacheReadRepair, CacheRepairStatus, DiscoveryCheckpoint, DiscoveryPage,
@@ -49,6 +50,7 @@ pub use query::{
     ObjectQuery, RelationshipDirection, RelationshipQuery, SnapshotFreshness, StoreFreshness,
     StoredObject, StoredRelationship,
 };
+pub use retention::SyncArtifactPrune;
 use rusqlite::backup::Backup;
 use rusqlite::{params, Connection, ErrorCode, OpenFlags, OptionalExtension, TransactionBehavior};
 pub use search::{SearchPage, SearchQuery, SearchReceipt, SearchResult};

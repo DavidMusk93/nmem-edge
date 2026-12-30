@@ -6,7 +6,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use nmem_edge::config::EdgeConfig;
 use nmem_edge::mcp::McpService;
@@ -36,6 +36,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         "serve" => serve(parsed).await?,
         "bootstrap" => bootstrap(parsed).await?,
         "ostore-sync" => ostore_sync(parsed).await?,
+        "prune-sync-artifacts" => prune_sync_artifacts(parsed).await?,
         "import-python-spool" => import_python_spool(parsed).await?,
         "backup" => backup(parsed).await?,
         "verify-store" => verify_store(parsed).await?,
@@ -65,6 +66,7 @@ async fn serve(args: Arguments) -> Result<(), Box<dyn Error>> {
     let mut config = EdgeConfig::from_env()?;
     let listen_addrs = config.listen_addrs.clone();
     let mut service = McpService::production(config.clone())?;
+    let maintenance_store = service.store();
     let worker = if config.owner_gateway() || config.remote_writes_enabled {
         let store = service
             .store()
@@ -134,6 +136,9 @@ async fn serve(args: Arguments) -> Result<(), Box<dyn Error>> {
     if let Some(lane) = ostore_lane {
         exits.push(start_ostore_worker(lane));
     }
+    if let Some(store) = maintenance_store {
+        exits.push(start_maintenance_worker(store));
+    }
     supervise_server(serve_listeners(listeners, service), exits).await?;
     Ok(())
 }
@@ -165,6 +170,60 @@ async fn serve_listeners(
         Some(Err(error)) => Err(io::Error::other(format!("listener task failed: {error}"))),
         None => Err(io::Error::other("no listeners configured")),
     }
+}
+
+fn now_unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or_default()
+}
+
+fn start_maintenance_worker(store: Store) -> oneshot::Receiver<Result<(), String>> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("maintenance runtime");
+    let (exit_tx, exit_rx) = oneshot::channel();
+    std::thread::Builder::new()
+        .name("nmem-edge-maintenance".to_string())
+        .spawn(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                runtime.block_on(async move {
+                    // Let requests and startup verification settle first.
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    loop {
+                        match store.collect_sync_artifacts(now_unix_ms()).await {
+                            Ok(report) if report.total() > 0 => {
+                                eprintln!(
+                                    "nmem-edge sync artifact retention: {}",
+                                    serde_json::to_string(&report)
+                                        .unwrap_or_else(|_| "{}".to_string())
+                                );
+                            }
+                            Ok(_) => {}
+                            Err(error) => {
+                                eprintln!("nmem-edge sync artifact retention failed: {error}");
+                            }
+                        }
+                        tokio::time::sleep(Duration::from_secs(6 * 60 * 60)).await;
+                    }
+                })
+            }))
+            .map_err(|_| "maintenance worker panicked".to_string());
+            let _ = exit_tx.send(result);
+        })
+        .expect("maintenance thread");
+    exit_rx
+}
+
+async fn prune_sync_artifacts(args: Arguments) -> Result<(), Box<dyn Error>> {
+    args.require_empty()?;
+    let config = EdgeConfig::from_env()?;
+    let store = Store::open(&config.state_root)?;
+    let report = store.collect_sync_artifacts(now_unix_ms()).await?;
+    println!("{}", serde_json::to_string(&report)?);
+    Ok(())
 }
 
 fn start_sync_worker(
